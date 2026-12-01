@@ -25,7 +25,9 @@
 
 #ifndef _WIN32
 # include <fcntl.h>
+# include <netinet/in.h>
 # include <pthread.h>
+# include <sys/socket.h>
 # include <sys/types.h>
 # include <sys/wait.h>
 # include <unistd.h>
@@ -621,6 +623,81 @@ static void test_destroy_detaches(void) {
         destroy_detaches_on(EVFLAG_AUTO | EVFLAG_SIGNALFD, "auto+signalfd");
 #endif
 }
+
+/* ---- a pass after a watched descriptor was closed reports what is ready (qb Huly QB-1283) ----
+   A watcher stopped before its descriptor is closed leaves the loop a change for its next pass -- the removal of the
+   descriptor's filter --, and that change finds the descriptor gone: no descriptor at all (EBADF), or, its number
+   taken by a socket watched for something else, no filter (ENOENT). On kqueue a kevent() whose changes met an error
+   returns that error alone, neither scanning nor waiting: the pass reported nothing, the writable socket beside it
+   included, and a blocking pass returned at once. Every backend this build has: an unbound datagram socket is never
+   readable here and always writable, so a pass reports it exactly once. */
+#ifndef _WIN32
+static int cd_writable, cd_readable;
+static void cd_write_cb(struct ev_loop *l, ev_io *w, int r) { (void)l; (void)w; (void)r; ++cd_writable; }
+static void cd_read_cb(struct ev_loop *l, ev_io *w, int r) { (void)l; (void)w; (void)r; ++cd_readable; }
+static void closed_descriptor_pass_on(unsigned int flag, const char *backend) {
+    char            name[200];
+    ev_io           on_closed, on_ready, again;
+    int             closed, ready, first, second;
+    struct ev_loop *l = ev_loop_new(flag);
+    if (!l) { snprintf(name, sizeof name, "%s: a pass after a watched descriptor was closed", backend); SKIP(name, "the backend is not available on this host"); return; }
+    closed = socket(AF_INET, SOCK_DGRAM, 0);
+    ready  = socket(AF_INET, SOCK_DGRAM, 0);
+    if (closed < 0 || ready < 0) {
+        snprintf(name, sizeof name, "%s: a pass after a watched descriptor was closed", backend); SKIP(name, "socket()");
+        if (closed >= 0) close(closed);
+        if (ready >= 0) close(ready);
+        ev_loop_destroy(l);
+        return;
+    }
+    cd_writable = cd_readable = 0;
+    ev_io_init(&on_closed, cd_read_cb, closed, EV_READ); ev_io_start(l, &on_closed);
+    ev_io_init(&on_ready, cd_write_cb, ready, EV_WRITE); ev_io_start(l, &on_ready);
+    ev_run(l, EVRUN_NOWAIT); /* the backend learns both */
+    snprintf(name, sizeof name, "%s: one pass reports the writable socket once", backend);
+    OK(cd_writable == 1 && cd_readable == 0, name);
+    ev_io_stop(l, &on_closed); /* the filter's removal is left for the next pass ... */
+    close(closed);             /* ... which finds the descriptor gone */
+    ev_run(l, EVRUN_NOWAIT);
+    snprintf(name, sizeof name, "%s: the pass after a watched descriptor was closed still reports the one beside it (%d)", backend, cd_writable);
+    OK(cd_writable == 2 && cd_readable == 0, name);
+    ev_io_stop(l, &on_ready);
+    close(ready);
+
+    /* the number taken again by a socket watched for writing, where the closed one was watched for reading */
+    first = socket(AF_INET, SOCK_DGRAM, 0);
+    if (first < 0) { snprintf(name, sizeof name, "%s: a closed descriptor's number taken again", backend); SKIP(name, "socket()"); ev_loop_destroy(l); return; }
+    cd_writable = cd_readable = 0;
+    ev_io_init(&on_closed, cd_read_cb, first, EV_READ); ev_io_start(l, &on_closed);
+    ev_run(l, EVRUN_NOWAIT); /* the backend learns it for reading */
+    ev_io_stop(l, &on_closed);
+    close(first);
+    second = socket(AF_INET, SOCK_DGRAM, 0); /* POSIX: the lowest free number -- the first one's */
+    if (second != first) {
+        snprintf(name, sizeof name, "%s: a closed descriptor's number taken again", backend); SKIP(name, "socket() gave another number");
+        if (second >= 0) close(second);
+        ev_loop_destroy(l);
+        return;
+    }
+    ev_io_init(&again, cd_write_cb, second, EV_WRITE); ev_io_start(l, &again);
+    ev_run(l, EVRUN_NOWAIT);
+    snprintf(name, sizeof name, "%s: a closed descriptor's number taken again for writing is reported writable by the next pass (%d)", backend, cd_writable);
+    OK(cd_writable == 1 && cd_readable == 0, name);
+    ev_io_stop(l, &again);
+    close(second);
+    ev_loop_destroy(l);
+}
+static void test_closed_descriptor_pass(void) {
+    static const struct { unsigned int flag; const char *name; } all[] = {
+        {EVBACKEND_SELECT, "select"}, {EVBACKEND_POLL, "poll"}, {EVBACKEND_EPOLL, "epoll"}, {EVBACKEND_KQUEUE, "kqueue"},
+        {EVBACKEND_PORT, "port"}, {EVBACKEND_LINUXAIO, "linuxaio"}, {EVBACKEND_IOURING, "iouring"},
+    };
+    unsigned int have = ev_supported_backends();
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
+        if (have & all[i].flag)
+            closed_descriptor_pass_on(all[i].flag, all[i].name);
+}
+#endif
 
 /* ---- the DEFAULT loop comes back clean after it was destroyed with watchers on it (Huly QB-1246) ----
  * Its structure is static: ev_default_loop() after ev_loop_destroy() finds what the destroy left. The detach resets
@@ -1901,6 +1978,9 @@ int main(void) {
     test_feed_event();
     test_stop_inactive();
     test_destroy_detaches();
+#ifndef _WIN32
+    test_closed_descriptor_pass();
+#endif
     test_default_loop_recreated();
     test_many_timers();
     test_async_from_thread();

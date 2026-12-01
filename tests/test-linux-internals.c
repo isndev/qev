@@ -18,7 +18,9 @@
  * through a wrapper over the loop's backend poll, and that a blocking pass is still woken by it.
  * Two more of the loop's own fds are read the same way: the inotify fd behind ev_stat, which must
  * be polled while a path is watched and not after the last watch went, a fork included, and the
- * linux aio backend's own epoll fd, which is no fd a poll is for (both Huly QB-1277).
+ * linux aio backend's own epoll fd, which is no fd a poll is for (both Huly QB-1277). And epoll_ctl
+ * is renamed to a wrapper that refuses one descriptor with ENOSPC: a pass whose reify kills a
+ * descriptor tells it without waiting its timeout (Huly QB-1283).
  *
  * Registered by CMake only on Linux with <sys/timerfd.h>.
  */
@@ -31,6 +33,20 @@
 #define EV_USE_TIMERFD 1
 #undef EV_USE_LINUXAIO
 #define EV_USE_LINUXAIO 1
+/* epoll_ctl refuses one chosen descriptor with ENOSPC -- fs.epoll.max_user_watches reached -- for the reify-kill case
+   below; every other call is the system's. Declared from the system's header first, then the loop's calls renamed. */
+#include <errno.h>
+#include <sys/epoll.h>
+static int ctl_refuse_fd = -1;
+static int
+qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
+    if (fd == ctl_refuse_fd && op != EPOLL_CTL_DEL) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return epoll_ctl(epfd, op, fd, ev);
+}
+#define epoll_ctl qev_test_epoll_ctl
 #include "../ev.c"
 
 #include <stdio.h>
@@ -408,6 +424,42 @@ static int aio_own_fd(unsigned *count, int *polls_far, int *piped) {
 #endif
 }
 
+/* A descriptor epoll_ctl refuses while a pass reifies -- ENOSPC, on a descriptor that is open, in every build -- is
+   killed there, its watcher stopped and told EV_ERROR: that pass has something to invoke and does not then wait its
+   timeout (Huly QB-1283, review 36 m1: it slept until the 0.5 s timer before telling it). Returns 1 when the kill was
+   told, 0 when it was not, -1 with no epoll loop or no pipe; *took is the pass's length. */
+static int  rk_told, rk_events;
+static void rk_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; ++rk_told; rk_events |= r; }
+static void rk_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; }
+static int reify_kill_wait(double *took) {
+    struct ev_loop *l = ev_loop_new(EVBACKEND_EPOLL);
+    int             fds[2];
+    ev_io           w;
+    ev_timer        t;
+    ev_tstamp       began;
+    if (!l)
+        return -1;
+    if (pipe(fds) != 0) {
+        ev_loop_destroy(l);
+        return -1;
+    }
+    rk_told = rk_events = 0;
+    ctl_refuse_fd = fds[0];
+    began = ev_time();
+    ev_now_update(l);
+    ev_timer_init(&t, rk_timer_cb, 0.5, 0.); ev_timer_start(l, &t);
+    ev_io_init(&w, rk_io_cb, fds[0], EV_READ); ev_io_start(l, &w);
+    ev_run(l, EVRUN_ONCE); /* the reify refuses the pipe: killed, its EV_ERROR pending */
+    *took = ev_time() - began;
+    ctl_refuse_fd = -1;
+    ev_io_stop(l, &w);
+    ev_timer_stop(l, &t);
+    ev_loop_destroy(l);
+    close(fds[0]);
+    close(fds[1]);
+    return rk_told == 1 && (rk_events & EV_ERROR);
+}
+
 int main(void) {
     int r, expected;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -476,10 +528,23 @@ int main(void) {
         }
     }
 
+    {
+        double took = 0.;
+        r = reify_kill_wait(&took);
+        if (r < 0)
+            SKIP("a descriptor epoll refuses while a pass reifies", "no epoll loop or no pipe on this host");
+        else {
+            char name[200];
+            expected += 1;
+            snprintf(name, sizeof name, "a descriptor epoll_ctl refuses with ENOSPC at the reify is told EV_ERROR without the pass waiting its 0.5 s timeout (%.3f s, QB-1283)", took);
+            OK(r == 1 && took < 0.25, name);
+        }
+    }
+
     printf("\n== linux-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
-    /* Twelve timerfd checks, nine inotify checks, three linux aio checks; a group skips whole only where
-       the host refuses its fd (timerfd_create exists since 2.6.25, inotify since 2.6.13, linux aio's poll
-       since 4.19). A run below what the groups that ran expect measured less than it claims. */
+    /* Twelve timerfd checks, nine inotify checks, three linux aio checks, one epoll check; a group skips whole only
+       where the host refuses its fd (timerfd_create exists since 2.6.25, inotify since 2.6.13, linux aio's poll
+       since 4.19, epoll since 2.6). A run below what the groups that ran expect measured less than it claims. */
     if (!g_fail && g_run < expected) {
         printf("== FAIL: only %d checks ran; %d are expected ==\n", g_run, expected);
         return 1;

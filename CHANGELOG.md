@@ -81,6 +81,42 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Fixed
 
+- **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
+  stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
+  that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no
+  descriptor), no descriptor on FreeBSD and OpenBSD (EBADF), and no filter anywhere once a new descriptor took the
+  number (ENOENT). A `kevent()` call whose changes met an error returns that error alone -- XNU, FreeBSD and OpenBSD
+  neither scan nor wait then --, so the pass reported nothing, not even what was ready on every other descriptor: an
+  `EVRUN_NOWAIT` pass returned empty, a blocking one at once, its timer unfired. `kqueue_poll` makes the call again,
+  with the changes those errors resubmit and the same timeout, while it returns errors alone (three times at most); a
+  round that killed a descriptor -- a change the kernel refused -- scans the rounds after it without waiting.
+  `test-loops` holds it on every backend the build has (a descriptor closed beside a writable one; a closed descriptor's
+  number taken again for writing; a blocking pass waiting for its timer; on kqueue, in a build without assertions, a
+  killed descriptor told without waiting), and requires the kqueue legs to run wherever kqueue is built in.
+- **An io_uring blocking pass waits for its deadline after a watcher was stopped (qb Huly QB-1283).** Stopping a watcher
+  submits an `IORING_OP_POLL_REMOVE`, whose own completion -- and the one of the poll it cancels -- is posted as soon as
+  it is submitted -- for every watcher stopped or changed --: the next blocking pass found completions waiting, did not
+  sleep, found nothing in them to tell, and ended at once, its timer unfired. epoll, poll, select and kqueue wait there.
+  `iouring_cq_drain` returns how many completions changed the loop (an event fed, a descriptor killed or re-armed), and
+  `iouring_poll` waits again, for the time it has left, after a wake that changed nothing. `test-loops`' blocking leg (a
+  100 ms timer after a stopped watcher, one `EVRUN_ONCE`) holds it on every backend.
+- **A blocking pass whose changes killed a descriptor tells it without waiting (qb Huly QB-1283).** A descriptor the
+  backend refuses while `ev_run` makes the pass's changes is killed there, its watchers stopped and fed `EV_ERROR`: with
+  epoll, `epoll_ctl`'s ENOSPC (`fs.epoll.max_user_watches` reached) or ENOMEM on a descriptor that is open, in every
+  build, and EBADF, ELOOP or EINVAL in a build without assertions. An `EV_ERROR` callback that starts its watcher again
+  on a descriptor still refused is told again at the next pass, as on every backend. The wait was then computed as if
+  nothing were pending, and the pass slept its whole timeout -- the next timer, or `MAX_BLOCKTIME` -- before telling the
+  kill. `ev_run` compares the pending count across `fd_reify` on a pass that can wait, and cuts that pass's wait when
+  the reify added to it; what was pending before is left as it was. `test-linux-internals` holds it (`epoll_ctl`
+  refusing a pipe with ENOSPC beside a 0.5 s timer).
+- **A linux aio blocking pass waits for its deadline after a watcher was stopped, and tells a descriptor its submission
+  killed without waiting (qb Huly QB-1283).** Stopping or changing a watcher cancels its poll, and the cancelled poll's
+  event, of an older generation, ended the next blocking wait at once with nothing to tell; and the pass's changes are
+  submitted inside `linuxaio_poll`, after the wait was sized, so a descriptor refused there -- `io_submit`'s EBADF, or
+  epoll's ENOSPC or ENOMEM in its EINVAL fallback -- was killed and then waited for. `linuxaio_parse_events` and
+  `linuxaio_get_events_from_ring` return how many events told something, `linuxaio_get_events` waits again for the time
+  left after a wake that told nothing (an interrupted wait still ends it), and `linuxaio_poll` cuts its wait when its
+  submission killed a descriptor. `test-loops`' blocking, ready and kill legs hold it.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

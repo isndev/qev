@@ -81,6 +81,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Fixed
 
+- **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
+  stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
+  that change finds the descriptor gone (EBADF) or, its number taken again by a socket watched for something else, no
+  filter (ENOENT). A `kevent()` call whose changes met an error returns that error alone -- XNU, FreeBSD and OpenBSD
+  neither scan nor wait then --, so the pass reported nothing, not even what was ready on every other descriptor: an
+  `EVRUN_NOWAIT` pass returned empty, a blocking one at once. `kqueue_poll` makes the call again, with the changes those
+  errors resubmit and the same timeout, while it returns errors alone (three times at most). `test-loops` holds it on
+  every backend the build has (a descriptor closed beside a writable one; a closed descriptor's number taken again for
+  writing).
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

@@ -81,18 +81,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Fixed
 
-- **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
-  `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
-  fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer
-  reported it as a heap-use-after-free in `ev_timer_stop` and `ev_io_stop`; without a sanitizer it was a crash at
-  process exit (qb: a coroutine parked on a socket wait and owned by an object with static storage, SIGSEGV in a
-  g++ Release build; on Windows an access violation, `0xC0000005`, for one parked on a timeout). The loop now
-  detaches its watchers when it is destroyed (see Changed).
-- **The select backend no longer hands null pointers to `memcpy` while no descriptor is watched (Huly QB-1246).**
-  `select_poll` copied its four fd vectors on every pass; before the first `ev_io_start` they are null and their
-  size is 0, which `memcpy` does not allow: UndefinedBehaviorSanitizer stopped every program at its first pass on
-  `EVBACKEND_SELECT` (`ev_select.c`, "null pointer passed as argument 1"). The copies are made only when there is
-  something to copy; `select()` takes the null sets with `nfds` 0 as a plain timed wait, as before.
+- **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
+  stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
+  that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no
+  descriptor), no descriptor on FreeBSD and OpenBSD (EBADF), and no filter anywhere once a new descriptor took the
+  number (ENOENT). A `kevent()` call whose changes met an error returns that error alone -- XNU, FreeBSD and OpenBSD
+  neither scan nor wait then --, so the pass reported nothing, not even what was ready on every other descriptor: an
+  `EVRUN_NOWAIT` pass returned empty, a blocking one at once, its timer unfired. `kqueue_poll` makes the call again,
+  with the changes those errors resubmit and the same timeout, while it returns errors alone (three times at most); a
+  round that killed a descriptor scans the rounds after it without waiting. `test-loops` holds it on every backend the
+  build has (a descriptor closed beside a writable one; a closed descriptor's number taken again for writing; a blocking
+  pass waiting for its timer; on kqueue, in a build without assertions, a killed descriptor told without waiting), and
+  requires the kqueue legs to run wherever kqueue is built in.
 
 - **The realtime timerfd behind periodics no longer counts in `ev_io_count`: a loop that has held a periodic stops
   polling the backend on every non-blocking pass (Huly QB-1277).** `EV_USE_TIMERFD` (off by default,

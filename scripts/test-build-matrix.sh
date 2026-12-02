@@ -8,8 +8,9 @@
 # Exercises: CMake static + shared, autotools ./configure && make (libtool static
 # + shared), find_package(qev) consumer (static & shared), ASan/UBSan smoke,
 # per-backend runtime probe, the C++ (ev++.h) wrapper suite against the library and in the
-# single-loop (EV_MULTIPLICITY=0) embedding profile, and the opt-in profile (linux aio backend +
-# libevent compatibility layer) with its tests.
+# single-loop (EV_MULTIPLICITY=0) embedding profile, the opt-in profile (linux aio backend +
+# libevent compatibility layer) with its tests, and on Linux the internals test built as a host
+# without <linux/aio_abi.h> would build it.
 #
 # Emits "RESULT|<cell>|<PASS|FAIL|SKIP>|<detail>" lines and a final summary.
 # Exits 0 by default (the caller tallies RESULT lines). Set STRICT=1 to exit
@@ -357,6 +358,24 @@ if cmake -S . -B b-optin -DCMAKE_BUILD_TYPE=Release -DQB_EV_USE_LINUXAIO=ON -DQB
   elif [ "$(uname -s)" = Linux ] && [ "$AIO_RAN" -lt 2 ]; then res opt-in-profile FAIL "the linux aio cases did not run: $detail"
   else res opt-in-profile PASS "$detail"; fi
 else res opt-in-profile FAIL "build error: $(tail -3 b-optin.log b-optin-cfg.log 2>/dev/null|tr '\n' ' ')"; fi
+
+# ---- cell: the Linux internals test without <linux/aio_abi.h> --------------
+# ev.c turns linux aio off without the header, and test-linux-internals then compiles its aio checks out: they read
+# the loop's aio state, which exists only with the backend (qb Huly QB-1283, review 40 m1 -- unguarded, they stopped
+# the default build of such a host). Every runner has the header, so the cell configures as if it had not:
+# check_include_file keeps the cache entry it is given. The aio checks must say once that they are compiled out.
+if [ "$(uname -s)" = Linux ]; then
+  if cmake -S . -B b-noaio -DCMAKE_BUILD_TYPE=Release -DHAVE_LINUX_AIO_ABI_H=0 >b-noaio-cfg.log 2>&1 \
+     && cmake --build b-noaio -j --target qev-test-linux-internals >b-noaio.log 2>&1; then
+    W=$(grep -ci 'warning:' b-noaio.log)
+    ./b-noaio/qev-test-linux-internals >b-noaio-run.log 2>&1; NA_RC=$?
+    detail="$(grep '== linux-internals' b-noaio-run.log | tr -d '=' | sed 's/^ *//;s/ *$//')"
+    if [ "$W" != 0 ]; then res no-aio-header-internals FAIL "$W warnings: $(grep -i -m2 'warning:' b-noaio.log | tr '\n' ' ')"
+    elif [ "$NA_RC" -ne 0 ]; then res no-aio-header-internals FAIL "$detail $(grep -m2 'FAIL' b-noaio-run.log | tr '\n' ' ')"
+    elif [ "$(grep -c 'SKIP  linux aio: its own epoll fd' b-noaio-run.log)" != 1 ]; then res no-aio-header-internals FAIL "linux aio not compiled out, or said more than once: $detail"
+    else res no-aio-header-internals PASS "$detail"; fi
+  else res no-aio-header-internals FAIL "build error: $(tail -3 b-noaio.log b-noaio-cfg.log 2>/dev/null|tr '\n' ' ')"; fi
+fi
 
 # ---- cell: shared-prefix install ------------------------------------------
 # qb embeds this loop and installs it too, so both products can land in one prefix. They must not

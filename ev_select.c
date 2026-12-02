@@ -208,8 +208,12 @@ select_poll(EV_P_ ev_tstamp timeout) {
             /* qev (Huly QB-1283): waited again for the time LEFT, never the whole timeout -- each interruption re-armed
              * it, and a handled signal of a shorter period kept the wait from ever completing (the pass ~255 periods
              * late). None left: one more select() that does not wait, and the pass ends. */
-            if (deadline > 0.)
-                timeout = wait_left(deadline, whole);
+            if (deadline > 0.) {
+                static ev_tstamp lazy;
+                if (eintr == 0)
+                    lazy = get_clock() + whole;
+                timeout = wait_left(lazy, whole);
+            }
             continue;
         } else
             ev_syserr("(libev) select");

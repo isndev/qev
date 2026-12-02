@@ -8,8 +8,9 @@
 # Exercises: CMake static + shared, autotools ./configure && make (libtool static
 # + shared), find_package(qev) consumer (static & shared), ASan/UBSan smoke,
 # per-backend runtime probe, the C++ (ev++.h) wrapper suite against the library and in the
-# single-loop (EV_MULTIPLICITY=0) embedding profile, and the opt-in profile (linux aio backend +
-# libevent compatibility layer) with its tests.
+# single-loop (EV_MULTIPLICITY=0) embedding profile, the opt-in profile (linux aio backend +
+# libevent compatibility layer) with its tests, and on Linux the internals test built as a host
+# without <linux/aio_abi.h> would build it.
 #
 # Emits "RESULT|<cell>|<PASS|FAIL|SKIP>|<detail>" lines and a final summary.
 # Exits 0 by default (the caller tallies RESULT lines). Set STRICT=1 to exit
@@ -27,6 +28,13 @@ WORK="${WORK:-/work}"
 
 PASS=0; FAIL=0; SKIP=0
 res(){ printf 'RESULT|%s|%s|%s\n' "$1" "$2" "${3:-}"; case "$2" in PASS)PASS=$((PASS+1));; FAIL)FAIL=$((FAIL+1));; SKIP)SKIP=$((SKIP+1));; esac; }
+# Why a cell failed, from its logs (the configure or install log first): their first compiler, linker, CMake or CTest
+# error lines, each with the line after it (a CMake error's message), else a word that they hold none and their last
+# lines -- a configure failure is named, never an empty message or "Configuring incomplete" alone; a link error by the
+# symbol the linker names before its own "error:" line; a suite by the tests that failed (qb Huly QB-1283).
+why(){ local e f; e=$(grep -h -E -m3 -A1 'error:|CMake Error|undefined reference|Undefined symbols|tests failed out of|\((Failed|Timeout|SEGFAULT|Subprocess aborted|Exception)\)' "$@" 2>/dev/null | grep -v '^--$' | tr -s ' \n' ' ')
+  if [ -n "$e" ]; then printf '%s' "$e"
+  else printf 'no error line in %s; their last lines: ' "$*"; for f in "$@"; do tail -n 3 "$f" 2>/dev/null; done | tr -s ' \n' ' '; fi; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 
 # ---- toolchain (container only) -------------------------------------------
@@ -206,7 +214,7 @@ if cmake -S . -B b-static -DCMAKE_BUILD_TYPE=Release >b-static-cfg.log 2>&1 \
    && cmake --build b-static -j >b-static.log 2>&1 && ls b-static/libqev.a >/dev/null 2>&1; then
   W=$(grep -ci 'warning:' b-static.log)
   [ "$W" = 0 ] && res cmake-static PASS "libqev.a, 0 warn" || res cmake-static FAIL "$W warnings: $(grep -i -m2 'warning:' b-static.log | tr '\n' ' ')"
-else res cmake-static FAIL "build error: $(tail -3 b-static.log 2>/dev/null|tr '\n' ' ')"; fi
+else res cmake-static FAIL "build error: $(why b-static-cfg.log b-static.log)"; fi
 
 # The ordinary POSIX lane must execute every registered suite, not only build them: watchers,
 # loops, the ev++.h suite and the libevent layer's everywhere (Huly QB-1071), linux-internals on
@@ -221,7 +229,7 @@ if [ "$REGISTERED" -ge 4 ] && ctest --test-dir b-static --output-on-failure >b-s
     res cmake-full-suites FAIL "registered=$REGISTERED executed=$EXECUTED skipped=$SKIPPED"
   fi
 else
-  res cmake-full-suites FAIL "registered=$REGISTERED; $(tail -3 b-static-ctest.log 2>/dev/null | tr '\n' ' ')"
+  res cmake-full-suites FAIL "registered=$REGISTERED; $(why b-static-cfg.log b-static.log b-static-ctest.log)"
 fi
 
 # ---- cell: cmake shared ---------------------------------------------------
@@ -230,7 +238,7 @@ if cmake -S . -B b-shared -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON >b-s
   SO=$(ls b-shared/libqev.so* b-shared/libqev*.dylib 2>/dev/null | head -1)
   W=$(grep -ci 'warning:' b-shared.log)
   if [ -n "$SO" ] && [ "$W" = 0 ]; then res cmake-shared PASS "$(basename "$SO"), 0 warn"; else res cmake-shared FAIL "so='$SO' warn=$W: $(grep -i -m2 'warning:' b-shared.log | tr '\n' ' ')"; fi
-else res cmake-shared FAIL "build error: $(tail -3 b-shared.log 2>/dev/null|tr '\n' ' ')"; fi
+else res cmake-shared FAIL "build error: $(why b-shared-cfg.log b-shared.log)"; fi
 
 # ---- cell: cmake install + find_package(qev) consumer (static) ------------
 cmake --install b-static --prefix "$WORK/pfx-st" >inst-st.log 2>&1
@@ -244,7 +252,7 @@ EOF
 if cmake -S consumer -B consumer/b -DCMAKE_PREFIX_PATH="$WORK/pfx-st" >con-st.log 2>&1 \
    && cmake --build consumer/b -j >>con-st.log 2>&1 && consumer/b/c >con-st-run.log 2>&1; then
   res findpackage-consumer-static PASS "$(head -1 con-st-run.log)"
-else res findpackage-consumer-static FAIL "$(tail -3 con-st.log con-st-run.log 2>/dev/null|tr '\n' ' ')"; fi
+else res findpackage-consumer-static FAIL "$(why inst-st.log con-st.log con-st-run.log)"; fi
 
 # ---- cell: cmake install shared + consumer (links shared ev) --------------
 cmake --install b-shared --prefix "$WORK/pfx-sh" >inst-sh.log 2>&1
@@ -253,7 +261,7 @@ if cmake -S consumer -B consumer/bsh -DCMAKE_PREFIX_PATH="$WORK/pfx-sh" >con-sh.
   if DYLD_LIBRARY_PATH="$WORK/pfx-sh/lib" LD_LIBRARY_PATH="$WORK/pfx-sh/lib" consumer/bsh/c >con-sh-run.log 2>&1; then
     res findpackage-consumer-shared PASS "$(head -1 con-sh-run.log)"
   else res findpackage-consumer-shared FAIL "run: $(tail -2 con-sh-run.log|tr '\n' ' ')"; fi
-else res findpackage-consumer-shared FAIL "$(tail -3 con-sh.log|tr '\n' ' ')"; fi
+else res findpackage-consumer-shared FAIL "$(why inst-sh.log con-sh.log)"; fi
 
 # ---- cell: autotools configure + make (libtool: static + shared) ----------
 if have autoreconf; then
@@ -274,7 +282,7 @@ if have autoreconf; then
     if [ -n "$S" ] && $CC smoke.c -I"$APFX/include" -L"$APFX/lib" -lqev -o smoke_auto >auto-link.log 2>&1 \
        && DYLD_LIBRARY_PATH="$APFX/lib" LD_LIBRARY_PATH="$APFX/lib" ./smoke_auto >auto-run.log 2>&1; then
       res autotools-shared-run PASS "$(head -1 auto-run.log)"
-    else res autotools-shared-run FAIL "$(tail -2 auto-link.log auto-run.log 2>/dev/null|tr '\n' ' ')"; fi
+    else res autotools-shared-run FAIL "$(tail -n 2 auto-link.log auto-run.log 2>/dev/null|tr '\n' ' ')"; fi
   else res autotools-configure-make FAIL "$(grep -iE 'error|no such|cannot' auto-recon.log auto-cfg.log auto-make.log 2>/dev/null|head -3|tr '\n' ' ')"; fi
 else res autotools-configure-make SKIP "no autoreconf on host"; res autotools-shared-run SKIP "no autotools"; fi
 
@@ -298,7 +306,7 @@ if cmake -S . -B b-san -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS="$SAN" >b-san-cf
      && ASAN_OPTIONS=detect_leaks=$LEAK UBSAN_OPTIONS=halt_on_error=1 ./b-san/qev-test-cxx >san-cxx.log 2>&1; then
     res asan-ubsan-smoke PASS "$(grep -m1 ticks san-run.log); $(grep '== cxx' san-cxx.log | tr -d '=' | sed 's/^ *//;s/ *$//')"
   else res asan-ubsan-smoke FAIL "sanitizer: $(grep -iE 'runtime error|ERROR|leak|FAIL' san-run.log san-cxx.log 2>/dev/null|head -1)"; fi
-else res asan-ubsan-smoke FAIL "build/link: $(tail -2 b-san.log san-link.log 2>/dev/null|tr '\n' ' ')"; fi
+else res asan-ubsan-smoke FAIL "build/link: $(why b-san-cfg.log b-san.log san-link.log)"; fi
 
 # ---- cell: per-backend smoke ---------------------------------------------
 if $CC backend.c -Ib-static/include -Ib-static b-static/libqev.a -lm -o backendtest >be-link.log 2>&1; then
@@ -309,12 +317,12 @@ if $CC backend.c -Ib-static/include -Ib-static b-static/libqev.a -lm -o backendt
     case $rc in 0) detail="$detail $name=MATCH";; 2) detail="$detail $name=unsup";; *) detail="$detail $name=$out"; ok=0;; esac
   done
   [ "$ok" = 1 ] && res per-backend-smoke PASS "$detail" || res per-backend-smoke FAIL "$detail"
-else res per-backend-smoke FAIL "link: $(tail -2 be-link.log|tr '\n' ' ')"; fi
+else res per-backend-smoke FAIL "link: $(why be-link.log)"; fi
 
 # ---- cell: C++ ev++.h wrapper --------------------------------------------
 if $CXX smoke.cpp -Ib-static/include -Ib-static b-static/libqev.a -lm -o smoke_cxx >cxx-link.log 2>&1 && ./smoke_cxx >cxx-run.log 2>&1; then
   res cxx-qevpp-drive PASS "$(tail -1 cxx-run.log)"
-else res cxx-qevpp-drive FAIL "$(tail -2 cxx-link.log cxx-run.log 2>/dev/null|tr '\n' ' ')"; fi
+else res cxx-qevpp-drive FAIL "$(why cxx-link.log cxx-run.log)"; fi
 
 # ---- cells: the whole wrapper, in both of its profiles --------------------
 # The wrapper is templates, and a member nothing instantiates is never compiled: a direct call
@@ -353,10 +361,35 @@ if cmake -S . -B b-optin -DCMAKE_BUILD_TYPE=Release -DQB_EV_USE_LINUXAIO=ON -DQB
     && ./event_compat >event-compat-run.log 2>&1; EVC_RC=$?
   detail="$(grep '== loops' b-optin-loops.log | tr -d '=' | sed 's/^ *//;s/ *$//'), aio cases passed=$AIO_RAN; $(grep '== event-compat' event-compat-run.log 2>/dev/null | tr -d '=' | sed 's/^ *//;s/ *$//')"
   if [ "$W" != 0 ]; then res opt-in-profile FAIL "$W warnings: $(grep -i -m2 'warning:' b-optin.log | tr '\n' ' ')"
-  elif [ "$OPT_RC" -ne 0 ] || [ "$EVC_RC" -ne 0 ]; then res opt-in-profile FAIL "$detail $(grep -h 'FAIL' b-optin-loops.log event-compat-run.log event-compat-link.log 2>/dev/null | head -2 | tr '\n' ' ')"
+  elif [ "$OPT_RC" -ne 0 ] || [ "$EVC_RC" -ne 0 ]; then res opt-in-profile FAIL "$detail $(grep -h 'FAIL' b-optin-loops.log event-compat-run.log event-compat-link.log 2>/dev/null | head -8 | tr '\n' ' ')"
   elif [ "$(uname -s)" = Linux ] && [ "$AIO_RAN" -lt 2 ]; then res opt-in-profile FAIL "the linux aio cases did not run: $detail"
   else res opt-in-profile PASS "$detail"; fi
-else res opt-in-profile FAIL "build error: $(tail -3 b-optin.log b-optin-cfg.log 2>/dev/null|tr '\n' ' ')"; fi
+else res opt-in-profile FAIL "build error: $(why b-optin-cfg.log b-optin.log)"; fi
+
+# ---- cell: the Linux internals test without <linux/aio_abi.h> --------------
+# ev.c turns linux aio off without the header, and test-linux-internals then compiles its aio checks out: they read
+# the loop's aio state, which exists only with the backend (qb Huly QB-1283, review 40 m1 -- unguarded, they stopped
+# the default build of such a host). Every runner has the header, so the cell plays a host without it:
+# check_include_file keeps the cache entry it is given (HAVE_LINUX_AIO_ABI_H 0, read back from the generated
+# ev_config.h), and a <linux/aio_abi.h> that is an #error comes before the system's on the include path
+# (CMAKE_C_STANDARD_INCLUDE_DIRECTORIES, which CMake quotes) -- whatever still includes it stops the build. The test
+# target carries -Wall -Wextra (CMakeLists) and may raise no warning of its own here; its aio checks must say once
+# that they are compiled out.
+if [ "$(uname -s)" = Linux ]; then
+  mkdir -p shadow-aio/linux
+  printf '#error "<linux/aio_abi.h> is absent on the host this cell plays"\n' > shadow-aio/linux/aio_abi.h
+  if cmake -S . -B b-noaio -DCMAKE_BUILD_TYPE=Release -DHAVE_LINUX_AIO_ABI_H=0 "-DCMAKE_C_STANDARD_INCLUDE_DIRECTORIES=$PWD/shadow-aio" >b-noaio-cfg.log 2>&1 \
+     && cmake --build b-noaio -j --target qev-test-linux-internals >b-noaio.log 2>&1; then
+    W=$(grep 'warning:' b-noaio.log | grep -c 'tests/test-linux-internals.c')
+    ./b-noaio/qev-test-linux-internals >b-noaio-run.log 2>&1; NA_RC=$?
+    detail="$(grep '== linux-internals' b-noaio-run.log | tr -d '=' | sed 's/^ *//;s/ *$//')"
+    if ! grep -q '^#define HAVE_LINUX_AIO_ABI_H 0$' b-noaio/include/qev/ev_config.h; then res no-aio-header-internals FAIL "the cache entry did not reach ev_config.h: $(grep HAVE_LINUX_AIO_ABI_H b-noaio/include/qev/ev_config.h)"
+    elif [ "$W" != 0 ]; then res no-aio-header-internals FAIL "$W warnings in the test file: $(grep 'warning:' b-noaio.log | grep -m2 'tests/test-linux-internals.c' | tr '\n' ' ')"
+    elif [ "$NA_RC" -ne 0 ]; then res no-aio-header-internals FAIL "$detail $(grep -m2 'FAIL' b-noaio-run.log | tr '\n' ' ')"
+    elif [ "$(grep -c 'SKIP  linux aio: its own epoll fd, its two wake orders and its EINVAL fallback (not compiled in' b-noaio-run.log)" != 1 ]; then res no-aio-header-internals FAIL "linux aio not said compiled out, or said more than once: $detail"
+    else res no-aio-header-internals PASS "$detail"; fi
+  else res no-aio-header-internals FAIL "build error: $(why b-noaio-cfg.log b-noaio.log)"; fi
+fi
 
 # ---- cell: shared-prefix install ------------------------------------------
 # qb embeds this loop and installs it too, so both products can land in one prefix. They must not
@@ -434,7 +467,7 @@ if cmake -S . -B b-reduced -DCMAKE_BUILD_TYPE=Release -DQB_EV_WATCHERS_FULL=OFF 
       res reduced-profile FAIL "exit=$RED_RC ${RED:-no summary line}"
     fi
   fi
-else res reduced-profile FAIL "build error: $(tail -3 b-red.log b-red-cfg.log 2>/dev/null|tr '\n' ' ')"; fi
+else res reduced-profile FAIL "build error: $(why b-red-cfg.log b-red.log)"; fi
 
 # ---- cell: ev_wrap.h is reproducible from ev_vars.h -----------------------
 # update_ev_wrap regenerates 129 accessor macros, and nothing had ever asked it to reproduce

@@ -409,7 +409,7 @@ linuxaio_get_events(EV_P_ ev_tstamp timeout) {
         } else
             break; /* no events from the kernel, we are done */
 
-        if (told || interrupted || deadline == 0.)
+        if (told || deadline == 0.)
             timeout = EV_TS_CONST(0.); /* only wait in the first iteration */
         else {
             /* everything read was an older generation's: wait again, for the time left */

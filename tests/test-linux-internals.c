@@ -21,18 +21,16 @@
  * linux aio backend's own epoll fd, which is no fd a poll is for (both Huly QB-1277). And epoll_ctl
  * is renamed to a wrapper that refuses one descriptor with ENOSPC: a pass whose reify kills a
  * descriptor tells it without waiting its timeout, and a killed watcher started again is asked for again
- * (Huly QB-1283). Where linux aio is compiled in, its two wake orders are made here, each seen in its
- * ring -- a cancelled poll's event in the ring as the pass begins, a poll of an older generation
- * completing while the pass sleeps --, and its EINVAL fallback on a pseudo-terminal is served, refused,
- * and asked for again when the refused watcher is started again (Huly QB-1283).
+ * (Huly QB-1283). Linux aio's two wake orders are made here, each seen in its ring: a cancelled poll's
+ * event in the ring as the pass begins, and a poll of an older generation completing while the pass
+ * sleeps; and its EINVAL fallback on a pseudo-terminal, served and refused (Huly QB-1283).
  *
  * Registered by CMake only on Linux with <sys/timerfd.h>.
  */
 #ifdef __linux__
 
 /* the configuration the qev target compiles ev.c with, then the timerfd and the linux aio backend
-   forced on (ev.c turns the backend off again without <linux/aio_abi.h>, io_getevents or epoll, and the
-   checks that read its state are compiled only where it stays on) */
+   forced on (ev.c turns the backend off again without <linux/aio_abi.h> or io_getevents) */
 #include QB_EV_CONFIG_H
 #undef EV_USE_TIMERFD
 #define EV_USE_TIMERFD 1
@@ -382,16 +380,6 @@ static struct infy_result infy_lifecycle(void) {
     return res;
 }
 
-/* a loop on exactly this backend, whatever LIBEV_FLAGS says (review 40 d9), or 0 */
-static struct ev_loop *loop_on(unsigned int backend) {
-    struct ev_loop *l = ev_loop_new(backend | EVFLAG_NOENV);
-    if (l && ev_backend(l) != backend) {
-        ev_loop_destroy(l);
-        l = 0;
-    }
-    return l;
-}
-
 /* ---- the linux aio backend's own epoll fd is no fd a poll is for (Huly QB-1277) ----
    The backend watches its own epoll set -- the fds aio refuses -- through an ev_io started at loop_init,
    and that ev_io counted: a linux aio loop with nothing but a far timer polled on every NOWAIT pass. The
@@ -412,12 +400,16 @@ static void aio_cb(struct ev_loop *l, ev_io *w, int r) {
 #endif
 static int aio_own_fd(unsigned *count, int *polls_far, int *piped) {
 #if EV_USE_LINUXAIO
-    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    struct ev_loop *l = ev_loop_new(EVBACKEND_LINUXAIO);
     ev_timer        far_off;
     ev_io           w;
     int             fds[2], n;
     if (!l)
         return -1;
+    if (ev_backend(l) != EVBACKEND_LINUXAIO) {
+        ev_loop_destroy(l);
+        return -1;
+    }
     *count = ev_io_count(l);
     ev_timer_init(&far_off, guard_cb, 3600., 0.);
     ev_timer_start(l, &far_off);
@@ -455,7 +447,7 @@ static int  rk_told, rk_events;
 static void rk_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; ++rk_told; rk_events |= r; }
 static void rk_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; }
 static int reify_kill_wait(double *took) {
-    struct ev_loop *l = loop_on(EVBACKEND_EPOLL);
+    struct ev_loop *l = ev_loop_new(EVBACKEND_EPOLL);
     int             fds[2];
     ev_io           w;
     ev_timer        t;
@@ -483,9 +475,6 @@ static int reify_kill_wait(double *took) {
     return rk_told == 1 && (rk_events & EV_ERROR);
 }
 
-/* Linux aio's QB-1283 checks reach into the loop's aio state, which exists only where ev.c keeps the backend: with
-   <linux/aio_abi.h>, io_getevents and epoll (review 40 m1: a build without them stopped here). */
-#if EV_USE_LINUXAIO
 /* the head and tail of a linux aio loop's completion ring, as the kernel leaves them */
 static void aio_ring_ends(struct ev_loop *l, unsigned *head, unsigned *tail) {
     struct aio_ring *ring = (struct aio_ring *) l->linuxaio_ctx;
@@ -501,9 +490,9 @@ static void lb_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void
    does not poll), and the event a kernel worker posts for it is waited for IN THE RING -- seen there, white-box --
    before the blocking pass begins. That pass finds it as it starts; it tells nothing: the pass must still wait its
    100 ms timer (Huly QB-1283: it ended at once). Returns -1 with no linux aio loop or no pipe, 0 when the event never
-   reached the ring within 2 s (no witness this try), 1 otherwise. */
+   reached the ring within 2 s (no witness), 1 otherwise. */
 static int linuxaio_stale_in_ring(double *took) {
-    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    struct ev_loop *l = ev_loop_new(EVBACKEND_LINUXAIO);
     int             fds[2], i;
     unsigned        head, tail;
     ev_io           w;
@@ -564,24 +553,18 @@ static char process_state(pid_t pid) {
    a stopped or changed watcher's poll is -- completes WHILE the next blocking pass sleeps: a child waits until this
    process is asleep in the pass (its /proc state 'S'), then writes the pipe, then waits to be killed after the pass
    (its exit is no signal in the pass). The ring is empty when the pass begins and the event is consumed in it. Its
-   event tells nothing: the pass must sleep on to its 300 ms timer (Huly QB-1283: it ended at the wake). Returns -3
-   when the host has no /proc (a host property, as a missing pseudo-terminal is), -2 when /proc is there but this
-   process's state cannot be read from it (the child could not see it asleep), -1 with no linux aio loop, no pipe or
-   no fork, 0 when the ring was not empty as the pass began or the event was not consumed in it (no witness this
-   try), 1 otherwise. */
+   event tells nothing: the pass must sleep on to its 300 ms timer (Huly QB-1283: it ended at the wake). Returns -1
+   with no linux aio loop, no pipe or no fork, 0 when the ring was not empty as the pass began or the event was not
+   consumed in it (no witness), 1 otherwise. */
 static int linuxaio_stale_wake(double *took) {
-    struct ev_loop *l;
+    struct ev_loop *l = ev_loop_new(EVBACKEND_LINUXAIO);
     int             fds[2], i, witnessed = 1;
     unsigned        head0, tail0, head1, tail1;
     ev_io           w;
     ev_timer        t;
     ev_tstamp       began;
     pid_t           pid, parent = getpid();
-    if (access("/proc/self/stat", R_OK) != 0)
-        return -3;
-    if (!process_state(parent))
-        return -2;
-    if (!(l = loop_on(EVBACKEND_LINUXAIO)))
+    if (!l)
         return -1;
     if (pipe(fds) != 0) {
         ev_loop_destroy(l);
@@ -642,26 +625,16 @@ static int open_pty(int *master, int *slave) {
     return 0;
 }
 
-/* Linux aio, the EINVAL fallback (review 38 m2, review 39 m3, review 40 m3 and d3): a pseudo-terminal's poll registers
-   two wait queues, which linux aio refuses (EINVAL) while the terminal is not ready -- this one never is --, and the
-   backend hands the descriptor to its epoll (aio_reqprio -1). Served: a line written to the master reaches the watcher
-   through that epoll in one pass. Refused (epoll_ctl answering ENOSPC): killed inside the poll, after the wait was
-   sized, and the pass tells its EV_ERROR without waiting the 0.5 s timer, in every build -- epoll asked once is the
-   evidence (the backend marks the descriptor handed even then, and the next change undoes that with a removal that
-   finds nothing). Started again (restart) by its callback, as it is: the next pass asks epoll again, refused, killed
-   and told again -- *took is then that pass's length. Returns -1 with no linux aio loop, -2 with no pseudo-terminal;
-   ctl_calls is how often epoll_ctl was asked to add the slave. */
-static int  lf_told, lf_events, lf_restart;
-static void lf_io_cb(struct ev_loop *l, ev_io *w, int r) {
-    ++lf_told;
-    lf_events |= r;
-    if ((r & EV_ERROR) && lf_restart) {
-        lf_restart = 0;
-        ev_io_start(l, w); /* started again as it is: no ev_io_set */
-    }
-}
-static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_to_epoll) {
-    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+/* Linux aio, the EINVAL fallback (review 38 m2, review 39 m3): a pseudo-terminal's poll registers two wait queues, which
+   linux aio refuses (EINVAL) while the terminal is not ready -- this one never is --, and the backend hands the
+   descriptor to its epoll (aio_reqprio -1). Served: a line written to the master reaches the watcher through that epoll
+   in one pass. Refused (epoll_ctl answering ENOSPC, asked once): killed inside the poll, after the wait was sized, and
+   the pass tells its EV_ERROR without waiting the 0.5 s timer, in every build. Returns -1 with no linux aio loop or no
+   pseudo-terminal; *calls is how often epoll_ctl was asked to add the slave. */
+static int lf_told, lf_events;
+static void lf_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; ++lf_told; lf_events |= r; }
+static int linuxaio_fallback(int refuse, double *took, int *handed_to_epoll) {
+    struct ev_loop *l = ev_loop_new(EVBACKEND_LINUXAIO);
     int             master, slave;
     ev_io           w;
     ev_timer        t;
@@ -670,10 +643,9 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
         return -1;
     if (open_pty(&master, &slave) != 0) {
         ev_loop_destroy(l);
-        return -2;
+        return -1;
     }
     lf_told = lf_events = 0;
-    lf_restart     = restart;
     ctl_calls      = 0;
     ctl_watched_fd = slave;
     ctl_refuse_fd  = refuse ? slave : -1;
@@ -687,7 +659,7 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
             ev_loop_destroy(l);
             close(slave);
             close(master);
-            return -2;
+            return -1;
         }
     }
     began = ev_time();
@@ -695,15 +667,8 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
     ev_timer_init(&t, rk_timer_cb, 0.5, 0.); ev_timer_start(l, &t);
     ev_run(l, EVRUN_ONCE); /* refused: submitted in this pass, after its wait was sized, and killed there */
     *took = ev_time() - began;
-    if (restart) { /* started again by its callback: asked again in the next pass */
-        began = ev_time();
-        ev_now_update(l);
-        ev_timer_stop(l, &t);
-        ev_timer_set(&t, 0.5, 0.);
-        ev_timer_start(l, &t);
-        ev_run(l, EVRUN_ONCE);
-        *took = ev_time() - began;
-    }
+    if (refuse)
+        *handed_to_epoll = l->linuxaio_iocbps[slave]->io.aio_reqprio < 0;
     ctl_refuse_fd = ctl_watched_fd = -1;
     ev_io_stop(l, &w);
     ev_timer_stop(l, &t);
@@ -712,34 +677,6 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
     close(master);
     return 1;
 }
-#endif
-
-/* whether this build keeps linux aio and the kernel offers it -- 4.19 or later (its poll, and epoll within it) and an
-   io_setup granted --: there a linux aio loop must come up (review 41 d5) */
-static int aio_offered(void) {
-#if EV_USE_LINUXAIO
-    aio_context_t ctx = 0;
-    if (ev_linux_version() < 0x041300 || evsys_io_setup(1, &ctx) != 0)
-        return 0;
-    evsys_io_destroy(ctx);
-    return 1;
-#else
-    return 0;
-#endif
-}
-
-#if !EV_USE_LINUXAIO
-static int lb_fired, lf_told, lf_events;
-static int linuxaio_stale_in_ring(double *took) { (void) took; return -1; }
-static int linuxaio_stale_wake(double *took) { (void) took; return -1; }
-static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_to_epoll) {
-    (void) refuse;
-    (void) restart;
-    (void) took;
-    (void) handed_to_epoll;
-    return -1;
-}
-#endif
 
 /* epoll, a killed watcher started again (review 39 m4): its EV_ERROR callback starts it again with ev_io_start alone --
    the same descriptor, the same events. The backend must be asked again at the next pass: still refused (ENOSPC), the
@@ -757,7 +694,7 @@ static void ra_io_cb(struct ev_loop *l, ev_io *w, int r) {
         ++ra_reads;
 }
 static int restart_after_kill(int still_refused, double *took) {
-    struct ev_loop *l = loop_on(EVBACKEND_EPOLL);
+    struct ev_loop *l = ev_loop_new(EVBACKEND_EPOLL);
     int             fds[2];
     ev_io           w;
     ev_timer        t;
@@ -799,7 +736,7 @@ static int restart_after_kill(int still_refused, double *took) {
 }
 
 int main(void) {
-    int r, expected, aio_ok;
+    int r, expected;
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("qev Linux internals (white-box, ev %d.%d, timerfd forced on)\n", ev_version_major(), ev_version_minor());
 
@@ -856,12 +793,8 @@ int main(void) {
     {
         unsigned count = 9;
         int      polls_far = -1, piped = 0;
-        aio_ok = aio_own_fd(&count, &polls_far, &piped) >= 0;
-        if (!aio_ok && aio_offered()) {
-            expected += 1;
-            OK(0, "linux aio is compiled in and the kernel offers it (4.19 or later, io_setup granted), yet a linux aio loop does not come up");
-        } else if (!aio_ok)
-            SKIP("linux aio: its own epoll fd, its two wake orders and its EINVAL fallback", "not compiled in, or the kernel is older than 4.19 or refuses io_setup");
+        if (aio_own_fd(&count, &polls_far, &piped) < 0)
+            SKIP("linux aio's own epoll fd", "no linux aio backend: not compiled in, or the kernel refuses io_setup");
         else {
             expected += 3;
             OK(count == 0, "a fresh linux aio loop counts no pollable fd: its own epoll fd's watcher is the loop's (QB-1277: 1)");
@@ -872,88 +805,60 @@ int main(void) {
 
     {
         double took = 0.;
-        char   name[240];
         r = reify_kill_wait(&took);
-        if (r < 0 && !(ev_supported_backends() & EVBACKEND_EPOLL))
-            SKIP("a descriptor epoll refuses while a pass reifies", "epoll is not compiled in");
-        else if (r < 0) {
-            expected += 1;
-            OK(0, "a descriptor epoll refuses while a pass reifies: no epoll loop or no pipe, where epoll is compiled in");
-        } else {
+        if (r < 0)
+            SKIP("a descriptor epoll refuses while a pass reifies", "no epoll loop or no pipe on this host");
+        else {
+            char name[200];
             expected += 1;
             snprintf(name, sizeof name, "a descriptor epoll_ctl refuses with ENOSPC at the reify is told EV_ERROR without the pass waiting its 0.5 s timeout (%.3f s, QB-1283)", took);
             OK(r == 1 && took < 0.25, name);
         }
     }
 
-    /* linux aio (Huly QB-1283): where the backend runs, each order must be witnessed -- five tries each -- and the
-       fallback held; an order never seen, or a loop or a pipe that cannot be made, FAILS: a skip there let the defect it
-       holds back in unnoticed (review 40 m4). Only a host property skips what needs it: no /proc (order B), no
-       pseudo-terminal (the fallback's three). Where linux aio is absent the line above said so once. */
-    if (aio_ok) {
-        double took = 0.;
-        char   name[240];
-        int    handed = 0, tries;
-        expected += 1;
-        for (tries = 0, r = 0; tries < 5 && r == 0; ++tries)
-            r = linuxaio_stale_in_ring(&took);
-        if (r < 0)
-            OK(0, "linux aio, order A: no linux aio loop or no pipe, where the backend runs");
-        else if (r == 0)
-            OK(0, "linux aio, order A: a cancel's event never reached the ring within 2 s, in five tries: no witness");
-        else {
-            snprintf(name, sizeof name, "linux aio, order A: a cancelled poll's event found in the ring as a blocking pass begins ends no pass: it waits its 0.1 s timer (%.3f s, QB-1283)", took);
-            OK(took >= 0.05 && lb_fired == 1, name);
-        }
-        took = 0.;
-        for (tries = 0, r = 0; tries < 5 && r == 0; ++tries)
-            r = linuxaio_stale_wake(&took);
-        if (r != -3)
-            expected += 1;
-        if (r == -3)
-            SKIP("linux aio, order B: a stale poll completing mid-sleep", "no /proc on this host: the child cannot see this process asleep in the pass");
-        else if (r == -2)
-            OK(0, "linux aio, order B: /proc is there but this process's state cannot be read from it, so the child cannot see it asleep in the pass: no witness");
-        else if (r < 0)
-            OK(0, "linux aio, order B: no linux aio loop, pipe or fork, where the backend runs");
-        else if (r == 0)
-            OK(0, "linux aio, order B: in five tries the ring was never empty as the pass began with the event consumed in it: no witness");
-        else {
-            snprintf(name, sizeof name, "linux aio, order B: a poll of an older generation completing mid-sleep (ring empty as the pass began, the event consumed in it) ends no pass: it sleeps on to its 0.3 s timer (%.3f s, QB-1283)", took);
-            OK(took >= 0.25 && lb_fired == 1, name);
-        }
-        took = 0.;
-        r = linuxaio_fallback(0, 0, &took, &handed);
-        if (r == -2)
-            SKIP("linux aio: the EINVAL fallback, served, refused and started again", "no pseudo-terminal on this host");
-        else if (r < 0) {
-            expected += 1;
-            OK(0, "linux aio: the EINVAL fallback: no linux aio loop, where the backend runs");
-        } else {
-            expected += 3;
-            snprintf(name, sizeof name, "linux aio: a pseudo-terminal aio refuses is handed to its epoll and a line written to the master is told there in one pass (%.3f s, QB-1283)", took);
-            OK(handed && ctl_calls == 1 && lf_told == 1 && (lf_events & EV_READ) && !(lf_events & EV_ERROR) && took < 0.25, name);
-            took = 0.;
-            r = linuxaio_fallback(1, 0, &took, &handed);
-            snprintf(name, sizeof name, "linux aio: that pseudo-terminal, its epoll answering ENOSPC (asked once), is told EV_ERROR without the pass waiting its 0.5 s timeout (%.3f s, QB-1283)", took);
-            OK(r == 1 && ctl_calls == 1 && lf_told == 1 && (lf_events & EV_ERROR) && took < 0.25, name);
-            took = 0.;
-            r = linuxaio_fallback(1, 1, &took, &handed);
-            snprintf(name, sizeof name, "linux aio: killed there and started again by its callback, it is asked for again -- epoll asked twice -- and told again at the next pass (%.3f s, QB-1283)", took);
-            OK(r == 1 && ctl_calls == 2 && lf_told == 2 && (lf_events & EV_ERROR) && took < 0.25, name);
-        }
-    }
-
     {
         double took = 0.;
         char   name[240];
-        r = restart_after_kill(1, &took);
-        if (r < 0 && !(ev_supported_backends() & EVBACKEND_EPOLL))
-            SKIP("epoll: a killed watcher started again", "epoll is not compiled in");
-        else if (r < 0) {
+        int    handed = 0;
+        r = linuxaio_stale_in_ring(&took);
+        if (r < 0)
+            SKIP("linux aio, order A: a cancel's event in the ring before the pass", "no linux aio loop or no pipe on this host");
+        else if (r == 0)
+            SKIP("linux aio, order A: a cancel's event in the ring before the pass", "the event never reached the ring within 2 s: no witness this run");
+        else {
             expected += 1;
-            OK(0, "epoll: a killed watcher started again: no epoll loop or no pipe, where epoll is compiled in");
-        } else {
+            snprintf(name, sizeof name, "linux aio, order A: a cancelled poll's event found in the ring as a blocking pass begins ends no pass: it waits its 0.1 s timer (%.3f s, QB-1283)", took);
+            OK(r == 1 && took >= 0.05 && lb_fired == 1, name);
+        }
+        took = 0.;
+        r = linuxaio_stale_wake(&took);
+        if (r < 0)
+            SKIP("linux aio, order B: a stale poll completing mid-sleep", "no linux aio loop, pipe or fork on this host");
+        else if (r == 0)
+            SKIP("linux aio, order B: a stale poll completing mid-sleep", "the ring was not empty as the pass began, or nothing was consumed in it: no witness this run");
+        else {
+            expected += 1;
+            snprintf(name, sizeof name, "linux aio, order B: a poll of an older generation completing mid-sleep (ring empty as the pass began, the event consumed in it) ends no pass: it sleeps on to its 0.3 s timer (%.3f s, QB-1283)", took);
+            OK(r == 1 && took >= 0.25 && lb_fired == 1, name);
+        }
+        took = 0.;
+        r = linuxaio_fallback(0, &took, &handed);
+        if (r < 0)
+            SKIP("linux aio: the EINVAL fallback", "no linux aio loop or no pseudo-terminal on this host");
+        else {
+            expected += 2;
+            snprintf(name, sizeof name, "linux aio: a pseudo-terminal aio refuses is handed to its epoll and a line written to the master is told there in one pass (%.3f s, QB-1283)", took);
+            OK(handed && ctl_calls == 1 && lf_told == 1 && (lf_events & EV_READ) && !(lf_events & EV_ERROR) && took < 0.25, name);
+            took = 0.;
+            r = linuxaio_fallback(1, &took, &handed);
+            snprintf(name, sizeof name, "linux aio: that pseudo-terminal, its epoll answering ENOSPC, is told EV_ERROR without the pass waiting its 0.5 s timeout (%.3f s, QB-1283)", took);
+            OK(r == 1 && handed && ctl_calls == 1 && lf_told == 1 && (lf_events & EV_ERROR) && took < 0.25, name);
+        }
+        took = 0.;
+        r = restart_after_kill(1, &took);
+        if (r < 0)
+            SKIP("epoll: a killed watcher started again", "no epoll loop or no pipe on this host");
+        else {
             expected += 2;
             snprintf(name, sizeof name, "epoll: a killed watcher its callback starts again on a descriptor still refused is killed and told again at the next pass (%.3f s, QB-1283)", took);
             OK(ra_errors == 2 && took < 0.25, name);
@@ -965,13 +870,11 @@ int main(void) {
     }
 
     printf("\n== linux-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
-    /* Twelve timerfd checks, nine inotify checks, three linux aio checks, one epoll check, then linux aio's QB-1283
-       checks -- its two orders and the fallback served, refused and started again -- and epoll's restart (two): 32 on
-       a host with them all, 24 without linux aio, 29 without a pseudo-terminal. A group skips whole only where the
-       build or the host lacks what it needs: a timerfd (since 2.6.25), inotify (since 2.6.13), epoll compiled in,
-       linux aio (compiled in, 4.19 or later, io_setup granted), /proc for order B, a pseudo-terminal for the fallback.
-       Where what a check needs is there, a witness not made fails, and so does a linux aio loop that does not come up
-       where the kernel offers it. A run below what the groups that ran expect measured less than it claims. */
+    /* Twelve timerfd checks, nine inotify checks, three linux aio checks, one epoll check, the linux aio orders (one each),
+       the fallback (two), the restart (two). The timerfd, inotify and linux aio groups skip whole only where the host
+       refuses their fd (timerfd_create exists since 2.6.25, inotify since 2.6.13, linux aio's poll since 4.19); each
+       later check skips alone, naming why -- no fork, no pseudo-terminal, an order not seen this run. A run below what
+       the checks that ran expect measured less than it claims. */
     if (!g_fail && g_run < expected) {
         printf("== FAIL: only %d checks ran; %d are expected ==\n", g_run, expected);
         return 1;

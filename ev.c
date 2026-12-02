@@ -2297,7 +2297,7 @@ ev_syscall_x86_64(long nr, unsigned long a1, unsigned long a2, unsigned long a3,
     register unsigned long r10 __asm__("r10") = a4;
     register unsigned long r8 __asm__("r8")   = a5;
     register unsigned long r9 __asm__("r9")   = a6;
-    __asm__ __volatile__("syscall" : "=a"(res) : "0"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "cc", "memory");
+    __asm__ __volatile__("syscall" : "=a"(res) : "0"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8) : "rcx", "r11", "cc", "memory");
     if (res < 0)
         errno = (int) -res;
     return res;

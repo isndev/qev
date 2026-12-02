@@ -81,6 +81,92 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Fixed
 
+- **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
+  stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
+  that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no
+  descriptor), no descriptor on FreeBSD and OpenBSD (EBADF), and no filter anywhere once a new descriptor took the
+  number (ENOENT). A `kevent()` call whose changes met an error returns that error alone -- XNU, FreeBSD and OpenBSD
+  neither scan nor wait then --, so the pass reported nothing, not even what was ready on every other descriptor: an
+  `EVRUN_NOWAIT` pass returned empty, a blocking one at once, its timer unfired. `kqueue_poll` makes the call again,
+  with the changes those errors resubmit and the same timeout, while it returns errors alone (three times at most); a
+  round that killed a descriptor -- a change the kernel refused -- scans the rounds after it without waiting.
+  `test-loops` runs its legs on every backend the build has (a descriptor closed beside a writable one; a closed
+  descriptor's number taken again for writing; a blocking pass waiting for its timer; a ready descriptor ending a
+  blocking pass at once; in a build without assertions, a killed descriptor told without waiting): under kqueue the
+  first three pin it and the kill leg holds the retry (a retry that waited after a kill went red there); the kqueue legs
+  are required wherever kqueue is built in.
+- **An io_uring blocking pass waits for its deadline after a watcher was stopped (qb Huly QB-1283).** Stopping a watcher
+  submits an `IORING_OP_POLL_REMOVE`, whose own completion -- and the one of the poll it cancels -- is posted as soon as
+  it is submitted -- for every watcher stopped or changed --: the next blocking pass found completions waiting, did not
+  sleep, found nothing in them to tell, and ended at once, its timer unfired. epoll, poll, select and kqueue wait there.
+  `iouring_cq_drain` returns how many completions changed the loop (an event fed, a descriptor killed or re-armed), and
+  `iouring_poll` waits again, for the time it has left, after a wake that changed nothing. `test-loops`' blocking leg (a
+  100 ms timer after a stopped watcher, one `EVRUN_ONCE`) holds it on every backend, and its ready leg (a pipe's byte
+  ends the pass at once) the count of what tells.
+- **A blocking pass whose changes killed a descriptor tells it without waiting (qb Huly QB-1283).** A descriptor the
+  backend refuses while `ev_run` makes the pass's changes is killed there, its watchers stopped and fed `EV_ERROR`: with
+  epoll, `epoll_ctl`'s ENOSPC (`fs.epoll.max_user_watches` reached) or ENOMEM on a descriptor that is open, in every
+  build, and EBADF, ELOOP or EINVAL in a build without assertions. An `EV_ERROR` callback that starts its watcher again
+  on a descriptor still refused has it told again at the next pass (below). The wait was then computed as if nothing
+  were pending, and the pass slept its whole timeout -- the next timer, or `MAX_BLOCKTIME` -- before telling the kill.
+  `ev_run` compares the pending count across `fd_reify` on a pass that can wait, and cuts that pass's wait when the
+  reify added to it; what was pending before is left as it was. `test-linux-internals` holds it (`epoll_ctl` refusing a
+  pipe with ENOSPC beside a 0.5 s timer).
+- **A watcher its `EV_ERROR` callback starts again is asked for again (qb Huly QB-1283).** `fd_kill` stops a refused
+  descriptor's watchers and feeds them `EV_ERROR`; one the callback starts again with `ev_io_start` alone -- the same
+  descriptor, the same events -- left the next `fd_reify` nothing that changed, and `backend_modify` was never called
+  again: the watcher active and silent for good on Linux epoll, kqueue, event ports, io_uring and linux aio (poll and
+  select kept the descriptor in their sets; wepoll's `ev_io_stop` removes a socket's registration with its last
+  watcher). `fd_kill` now marks the descriptor `EV__IOFDSET`: the next reify asks the backend again, whatever watchers
+  it then has -- a descriptor still refused is killed and told again, one no longer refused is watched; with no watcher
+  left the request is the removal the stop asked for already. A callback that starts its watcher again at every
+  `EV_ERROR` on a descriptor that stays refused is therefore called at every pass, as under poll and select: the
+  watcher's stop is the answer `EV_ERROR` gives. `test-loops`' kill leg, in a build without assertions, starts the
+  killed watcher again and requires it told again at the next pass on every backend the build has (red without the fix
+  on epoll, kqueue, io_uring and linux aio -- event ports by reading, no lane runs them --; poll and select are its
+  controls); `test-linux-internals` holds it in every build, with assertions and without, on epoll (`epoll_ctl` refusing
+  a pipe with ENOSPC: told again; the refusal ended: a byte reaches it) and on linux aio's EINVAL fallback (a
+  pseudo-terminal its epoll refuses, started again: epoll asked again, the kill told again).
+- **A linux aio blocking pass waits for its deadline after a watcher was stopped, and tells a descriptor its submission
+  killed without waiting (qb Huly QB-1283).** Stopping or changing a watcher cancels its poll, and the cancelled poll's
+  event, of an older generation, ended the next blocking wait at once with nothing to tell; and the pass's changes are
+  submitted inside `linuxaio_poll`, after the wait was sized, so a descriptor refused there -- `io_submit`'s EBADF in a
+  build without assertions, or epoll's ENOSPC or ENOMEM in its EINVAL fallback, in every build -- was killed and then
+  waited for. `linuxaio_parse_events` and `linuxaio_get_events_from_ring` return how many events told something,
+  `linuxaio_get_events` waits again for the time left after a wake that told nothing (an interrupted wait still ends
+  it), and `linuxaio_poll` cuts its wait when its submission killed a descriptor. The cancelled poll's event is posted
+  by a kernel worker after `io_cancel` returns, so a pass finds it in the ring as it begins or is woken by it, as the
+  scheduler has it; each order tells nothing. One pass still ends at once with nothing told, as in libev: the one that
+  regrows the ring (EAGAIN) -- or, when no new ring can be had, switches to epoll alone. `test-linux-internals` makes
+  each order -- each in a process of its own: io_uring rings torn down earlier in a thread interrupt its next wait
+  (EINTR), and an interrupted wait ends, as on every backend that returns on EINTR -- and sees it in the ring (a
+  cancelled poll's event there as the pass begins; a poll of an older generation completing while it sleeps) and holds
+  the EINVAL fallback on a pseudo-terminal, served and refused (the cut), in every Linux build that keeps linux aio
+  (`<linux/aio_abi.h>`, `io_getevents` and epoll) and whose kernel offers it (4.19 or later, `io_setup` granted a loop's
+  fifteen events), where an order it cannot witness in five tries fails, as does a linux aio loop that does not come up,
+  asked twice (only a host with no pseudo-terminal or no `/proc/self`, or whose aio quota was taken meanwhile, skips
+  what needs them; whatever the host offers -- a timerfd, an inotify fd, linux aio -- is asked of the kernel itself,
+  never of the loop, and a loop running without one the host grants fails, unless `LIBEV_FLAGS` declined it --
+  `EVFLAG_NOTIMERFD`, `EVFLAG_NOINOTIFY`, read as `ev.c` reads them -- or asks a backend the host cannot give, which
+  skips the groups that honour it); the test is built with `-Wall -Wextra` (unused parameters aside) wherever the
+  library is held to its strict warnings (`QB_EV_STRICT_WARNINGS`, GCC and Clang), `loops` and `linux-internals` share a
+  CTest `RESOURCE_LOCK` on the kernel's aio quota, and the matrix builds and runs the test as a host without
+  `<linux/aio_abi.h>` would (that header an `#error`); `test-loops` the blocking pass in whichever order the scheduler
+  gives, the ready leg and, in a build without assertions, the kill leg.
+- **The build matrix names why a cell failed (qb Huly QB-1283).** Six cells tailed two logs with `tail -N`, which GNU
+  tail refuses for more than one file -- its error went to `/dev/null`, and the cell printed nothing -- and a failed
+  configure left others with an empty message or "Configuring incomplete" alone. Every cell that builds now prints the
+  first compiler, linker or CMake error lines of its own logs -- the configure or install log first, a link error by the
+  symbol the linker names, each line with the one after it (a CMake error's message) -- or says its logs hold none; and
+  the opt-in cell lists every check that failed, up to eight. Shown on scratch copies: a configure error planted, each
+  cmake cell names it; a function the library no longer exports, each program that links it names the symbol.
+- **The raw system-call wrappers hand the kernel every argument (qb Huly QB-1283).** On x86-64 with GCC or Clang, `ev.c`
+  makes its own system calls through an `asm` block: `ev_syscall4` declared three arguments, so the fourth (`r10`) was
+  never loaded, and the block never named `r9`, the sixth, as an input. Neither had a caller -- linux aio calls
+  `ev_syscall1`, `ev_syscall2`, `ev_syscall3` and `ev_syscall5` -- so nothing misbehaved, but the first four- or
+  six-argument call would have handed the kernel whatever those registers held. `test-linux-internals` calls both
+  through the kernel: `epoll_ctl` with `ev_syscall4` (the event, its fourth argument) and `epoll_pwait` with
+  `ev_syscall6` and a signal mask, whose size -- the sixth -- the kernel checks.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

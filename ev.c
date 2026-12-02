@@ -2318,7 +2318,7 @@ ecb_binary16_to_float(uint16_t x) {
 #define ev_syscall1(nr, arg1) ev_syscall(nr, 1, arg1, 0, 0, 0, 0, 0)
 #define ev_syscall2(nr, arg1, arg2) ev_syscall(nr, 2, arg1, arg2, 0, 0, 0, 0)
 #define ev_syscall3(nr, arg1, arg2, arg3) ev_syscall(nr, 3, arg1, arg2, arg3, 0, 0, 0)
-#define ev_syscall4(nr, arg1, arg2, arg3, arg4) ev_syscall(nr, 4, arg1, arg2, arg3, arg4, 0, 0)
+#define ev_syscall4(nr, arg1, arg2, arg3, arg4) ev_syscall(nr, 3, arg1, arg2, arg3, arg4, 0, 0)
 #define ev_syscall5(nr, arg1, arg2, arg3, arg4, arg5) ev_syscall(nr, 5, arg1, arg2, arg3, arg4, arg5, 0)
 #define ev_syscall6(nr, arg1, arg2, arg3, arg4, arg5, arg6) ev_syscall(nr, 6, arg1, arg2, arg3, arg4, arg5, arg6)
 #else

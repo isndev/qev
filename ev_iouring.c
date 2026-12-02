@@ -454,7 +454,7 @@ again:
                 ret = poll(&pfd, 1, pms);
                 EV_ACQUIRE_CB;
                 if (ret < 0 && errno == EINTR) {
-                    return;
+                    continue;
                 }
                 if (ret < 0) {
                     ev_syserr("(libev) poll (io_uring fd)");

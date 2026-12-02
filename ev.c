@@ -2297,7 +2297,7 @@ ecb_binary16_to_float(uint16_t x) {
         register unsigned long r3 __asm__("rdx") = (unsigned long) (arg3);                                                                    \
         register unsigned long r2 __asm__("rsi") = (unsigned long) (arg2);                                                                    \
         register unsigned long r1 __asm__("rdi") = (unsigned long) (arg1);                                                                    \
-        __asm__ __volatile__("syscall\n\t" : "=a"(res) : "0"(nr), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r6) : "cc", "r11", "cx", "memory"); \
+        __asm__ __volatile__("syscall\n\t" : "=a"(res) : "0"(nr), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5) : "cc", "r11", "cx", "memory"); \
         if (res < 0)                                                                                                                          \
             errno = (int) -res;                                                                                                               \
         res;                                                                                                                                  \

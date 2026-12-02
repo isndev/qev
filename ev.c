@@ -3009,7 +3009,7 @@ get_clock(void) {
 inline_size ev_tstamp
 wait_left(ev_tstamp deadline, ev_tstamp whole) {
     ev_tstamp const left = deadline - get_clock();
-    return left < 0. ? 0. : left > whole ? whole : left;
+    return left > whole ? whole : left;
 }
 
 #if EV_MULTIPLICITY

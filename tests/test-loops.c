@@ -24,8 +24,12 @@
 #include <signal.h>
 
 #ifndef _WIN32
+# include <errno.h>
 # include <fcntl.h>
+# include <netinet/in.h>
 # include <pthread.h>
+# include <sys/socket.h>
+# include <sys/time.h>
 # include <sys/types.h>
 # include <sys/wait.h>
 # include <unistd.h>
@@ -51,6 +55,45 @@ static int g_fail = 0, g_run = 0, g_skip = 0;
 
 static void wd_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; ev_break(l, EVBREAK_ALL); }
 static void stop_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; ev_break(l, EVBREAK_ALL); }
+
+/* io_uring's ring teardown queues task work on every thread that used the ring, and it interrupts the wait that thread
+   is in when it arrives, 10 to 50 ms later, if the kernel does not restart it -- epoll_wait and io_getevents return
+   EINTR, and the pass ends there, as libev's does. By construction the MAIN thread never uses a ring: every io_uring leg
+   and case runs on a thread of its own, joined before the next check, and the loops it embeds elsewhere are never
+   io_uring's (review 47 m1). A helper's own waits are its io_uring loop's, made before the ring is torn down -- and
+   io_uring's wait is poll(2), which the kernel restarts. SIGALRM is blocked here while a helper runs, so that a signal
+   meant for it reaches it; a leg that wants one unblocks it for its own window (qb Huly QB-1283, review 46 d10, review
+   47 d1, d3). Should the thread not be made, the check runs here, said. */
+#ifdef __linux__
+struct own_thread_call { void (*fn)(void *); void *arg; };
+static void *own_thread_main(void *p) {
+    struct own_thread_call *c = (struct own_thread_call *) p;
+    c->fn(c->arg);
+    return NULL;
+}
+static void on_own_thread(void (*fn)(void *), void *arg, const char *what) {
+    struct own_thread_call c = { fn, arg };
+    pthread_t              t;
+    sigset_t               alarm, old;
+    sigemptyset(&alarm); sigaddset(&alarm, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &alarm, &old);
+    if (pthread_create(&t, NULL, own_thread_main, &c) != 0) {
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        printf("  NOTE  %s: no thread of its own could be made, run on this one\n", what);
+        fn(arg);
+        return;
+    }
+    pthread_join(t, NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+/* a case of its own, on a thread of its own */
+struct own_case { void (*test)(void); };
+static void run_own_case(void *p) { ((struct own_case *) p)->test(); }
+static void on_own_thread_case(void (*test)(void), const char *what) {
+    struct own_case c = { test };
+    on_own_thread(run_own_case, &c, what);
+}
+#endif
 
 /* ---- two loops do not share watchers ---- */
 static int iso_a, iso_b;
@@ -475,7 +518,10 @@ static void destroy_detaches_on(unsigned int flag, const char *backend) {
        fork watcher of its own on the outer loop, and the detach reaches it through its prepare watcher */
     ev_embed        emb;
     unsigned int    embeddable = ev_embeddable_backends() & ev_supported_backends();
-    struct ev_loop *inner      = embeddable ? ev_loop_new(embeddable) : 0;
+    struct ev_loop *inner;
+    if (flag != EVBACKEND_IOURING) /* an io_uring loop only on io_uring's own leg, on a thread of its own (review 47 m1) */
+        embeddable &= ~(unsigned int) EVBACKEND_IOURING;
+    inner = embeddable ? ev_loop_new(embeddable) : 0;
     if (inner && !(ev_backend(inner) & ev_embeddable_backends())) { ev_loop_destroy(inner); inner = 0; }
     if (inner) { ev_embed_init(&emb, 0, inner); ev_embed_start(l, &emb); ++watchers; }
 #endif
@@ -604,6 +650,10 @@ static void destroy_detaches_on(unsigned int flag, const char *backend) {
 # endif
 #endif
 }
+#ifdef __linux__
+struct dd_leg { unsigned int flag; const char *name; };
+static void dd_leg_run(void *p) { struct dd_leg *g = (struct dd_leg *) p; destroy_detaches_on(g->flag, g->name); }
+#endif
 static void test_destroy_detaches(void) {
     static const struct { unsigned int flag; const char *name; } all[] = {
         {EVBACKEND_SELECT, "select"}, {EVBACKEND_POLL, "poll"}, {EVBACKEND_EPOLL, "epoll"}, {EVBACKEND_KQUEUE, "kqueue"},
@@ -612,8 +662,16 @@ static void test_destroy_detaches(void) {
     unsigned int have = ev_supported_backends();
     destroy_detaches_on(EVFLAG_AUTO, "auto"); /* unconditional: every build has a backend */
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]) && !dd_left; ++i)
-        if (have & all[i].flag)
+        if (have & all[i].flag) {
+#ifdef __linux__
+            if (all[i].flag == EVBACKEND_IOURING) { /* a ring: on a thread of its own */
+                struct dd_leg g = { all[i].flag, all[i].name };
+                on_own_thread(dd_leg_run, &g, "iouring: a destroyed loop's watchers");
+                continue;
+            }
+#endif
             destroy_detaches_on(all[i].flag, all[i].name);
+        }
 #if defined(EV_USE_SIGNALFD) && EV_USE_SIGNALFD && EV_SIGNAL_ENABLE
     /* every run above watched its signal through a handler; this one asks for a signalfd, where the loop BLOCKS the
        signal instead, and the detach must give the mask back */
@@ -621,6 +679,290 @@ static void test_destroy_detaches(void) {
         destroy_detaches_on(EVFLAG_AUTO | EVFLAG_SIGNALFD, "auto+signalfd");
 #endif
 }
+
+/* ---- a pass after a watched descriptor was closed reports what is ready, and waits (qb Huly QB-1283) ----
+   A watcher stopped before its descriptor is closed leaves the loop a change for its next pass -- the removal of the
+   descriptor's filter --, and that change finds the descriptor gone: no filter on XNU (ENOENT: the close dropped them,
+   and a removal looks for no descriptor), no descriptor on FreeBSD and OpenBSD (EBADF), and no filter anywhere once a
+   new descriptor took the number (ENOENT). On kqueue a kevent() whose changes met an error returns that error alone,
+   neither scanning nor waiting: the pass reported nothing, the writable socket beside it included, and a blocking pass
+   returned at once, its timer unfired. Every backend this build has; an unbound datagram socket is never readable here
+   and always writable, so a pass reports it exactly once. Where kqueue is built in, its legs must run (a kqueue host
+   whose leg skipped would read green). */
+#ifndef _WIN32
+static int cd_writable, cd_readable, cd_fired, cd_events, cd_restart;
+static void cd_write_cb(struct ev_loop *l, ev_io *w, int r) { (void)l; (void)w; (void)r; ++cd_writable; }
+static void cd_read_cb(struct ev_loop *l, ev_io *w, int r) {
+    ++cd_readable;
+    cd_events |= r;
+    if ((r & EV_ERROR) && cd_restart) { cd_restart = 0; ev_io_start(l, w); } /* started again as it is: no ev_io_set */
+}
+static void cd_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void)l; (void)w; (void)r; ++cd_fired; }
+/* 1 when every leg ran, 0 when one could not (skipped, reported) */
+static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
+    char            name[240];
+    ev_io           on_closed, on_ready, again;
+    ev_timer        timer;
+    int             closed, ready, first, second;
+    ev_tstamp       began, took;
+    struct ev_loop *l = ev_loop_new(flag);
+    if (!l) { snprintf(name, sizeof name, "%s: a pass after a watched descriptor was closed", backend); SKIP(name, "the backend is not available on this host"); return 0; }
+    closed = socket(AF_INET, SOCK_DGRAM, 0);
+    ready  = socket(AF_INET, SOCK_DGRAM, 0);
+    if (closed < 0 || ready < 0) {
+        snprintf(name, sizeof name, "%s: a pass after a watched descriptor was closed", backend); SKIP(name, "socket()");
+        if (closed >= 0) close(closed);
+        if (ready >= 0) close(ready);
+        ev_loop_destroy(l);
+        return 0;
+    }
+    cd_writable = cd_readable = cd_fired = cd_events = 0;
+    ev_io_init(&on_closed, cd_read_cb, closed, EV_READ); ev_io_start(l, &on_closed);
+    ev_io_init(&on_ready, cd_write_cb, ready, EV_WRITE); ev_io_start(l, &on_ready);
+    ev_run(l, EVRUN_NOWAIT); /* the backend learns both */
+    snprintf(name, sizeof name, "%s: one pass reports the writable socket once", backend);
+    OK(cd_writable == 1 && cd_readable == 0, name);
+    ev_io_stop(l, &on_closed); /* the filter's removal is left for the next pass ... */
+    close(closed);             /* ... which finds the descriptor gone */
+    ev_run(l, EVRUN_NOWAIT);
+    snprintf(name, sizeof name, "%s: the pass after a watched descriptor was closed still reports the one beside it (%d)", backend, cd_writable);
+    OK(cd_writable == 2 && cd_readable == 0, name);
+    ev_io_stop(l, &on_ready);
+    close(ready);
+
+    /* the number taken again by a socket watched for writing, where the closed one was watched for reading */
+    first = socket(AF_INET, SOCK_DGRAM, 0);
+    if (first < 0) { snprintf(name, sizeof name, "%s: a closed descriptor's number taken again", backend); SKIP(name, "socket()"); ev_loop_destroy(l); return 0; }
+    cd_writable = cd_readable = 0;
+    ev_io_init(&on_closed, cd_read_cb, first, EV_READ); ev_io_start(l, &on_closed);
+    ev_run(l, EVRUN_NOWAIT); /* the backend learns it for reading */
+    ev_io_stop(l, &on_closed);
+    close(first);
+    second = socket(AF_INET, SOCK_DGRAM, 0); /* POSIX: the lowest free number -- the first one's */
+    if (second != first) {
+        snprintf(name, sizeof name, "%s: a closed descriptor's number taken again", backend); SKIP(name, "socket() gave another number");
+        if (second >= 0) close(second);
+        ev_loop_destroy(l);
+        return 0;
+    }
+    ev_io_init(&again, cd_write_cb, second, EV_WRITE); ev_io_start(l, &again);
+    ev_run(l, EVRUN_NOWAIT);
+    snprintf(name, sizeof name, "%s: a closed descriptor's number taken again for writing is reported writable by the next pass (%d)", backend, cd_writable);
+    OK(cd_writable == 1 && cd_readable == 0, name);
+    ev_io_stop(l, &again);
+
+    /* a blocking pass after it: nothing ready, a 100 ms timer -- the pass waits for it (the wait is asserted, not the
+       firing: a wait may end a hair before its deadline and leave the timer to the next pass) */
+    ev_io_init(&on_closed, cd_read_cb, second, EV_READ); ev_io_start(l, &on_closed);
+    ev_run(l, EVRUN_NOWAIT); /* the backend learns it */
+    ev_io_stop(l, &on_closed);
+    close(second);
+    /* the stop made, not polled, then 20 ms -- on linux aio the cancel's event, posted by a kernel worker after
+       io_cancel returns, is most often in the ring when the blocking pass begins, though nothing here holds that: a
+       loaded host may post it mid-sleep, and the pass must wait either way; test-linux-internals makes each order and
+       sees it in the ring (review 39, m1). kqueue's stale removal still rides the blocking pass's own kevent(), io_uring's
+       remove is submitted there too */
+    ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+    msleep(20);
+    began = ev_time();
+    ev_now_update(l); /* the timer counts from now, not from the loop time of the pass above (review 36, d2) */
+    ev_timer_init(&timer, cd_timer_cb, 0.1, 0.); ev_timer_start(l, &timer);
+    ev_run(l, EVRUN_ONCE);
+    took = ev_time() - began;
+    snprintf(name, sizeof name, "%s: a blocking pass after a watched descriptor was closed waits for its timer (%.3f s)", backend, (double) took);
+    OK(took >= 0.05, name);
+    while (cd_fired == 0 && ev_time() - began < 2.)
+        ev_run(l, EVRUN_ONCE);
+    ev_timer_stop(l, &timer);
+
+    /* a ready descriptor ends a blocking pass at once: a byte in a pipe before the pass, a 0.5 s timer -- a completion
+       that tells something ends io_uring's re-wait (review 37, m3) */
+    {
+        int fds[2];
+        if (pipe(fds) != 0) { snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass", backend); SKIP(name, "pipe()"); ev_loop_destroy(l); return 0; }
+        if (write(fds[1], "x", 1) != 1) { snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass", backend); SKIP(name, "write()"); close(fds[0]); close(fds[1]); ev_loop_destroy(l); return 0; }
+        cd_readable = cd_fired = cd_events = 0;
+        ev_io_init(&on_closed, cd_read_cb, fds[0], EV_READ); ev_io_start(l, &on_closed);
+        began = ev_time();
+        ev_now_update(l);
+        ev_timer_init(&timer, cd_timer_cb, 0.5, 0.); ev_timer_start(l, &timer);
+        ev_run(l, EVRUN_ONCE);
+        took = ev_time() - began;
+        snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass at once (%.3f s)", backend, (double) took);
+        OK(cd_readable == 1 && took < 0.25 && cd_fired == 0, name);
+        ev_io_stop(l, &on_closed);
+        ev_timer_stop(l, &timer);
+        close(fds[0]);
+        close(fds[1]);
+    }
+
+# ifdef NDEBUG
+    /* a pass whose changes killed a descriptor -- a watcher started on a number that is not open, the loop's contract
+       broken (a build with assertions stops at it): refused, its watcher stopped and told EV_ERROR -- does not then wait
+       the pass's whole timeout before it tells the kill, on every backend (reviews 35 m1, 37 m2: kqueue's retry, epoll's
+       wait after its reify, linux aio's wait after a kill at submission all waited). Its callback starts it again, as
+       it is, once: the next pass must ask the backend for it again and tell it again without waiting -- the reify saw
+       nothing that changed and it stayed active and silent for good on epoll, kqueue, event ports, io_uring and linux
+       aio until fd_kill asked for it (review 40 m3; poll and select kept it in their sets, and told it again) */
+    {
+        int gone = socket(AF_INET, SOCK_DGRAM, 0);
+        if (gone < 0) { snprintf(name, sizeof name, "%s: a killed descriptor told without waiting", backend); SKIP(name, "socket()"); ev_loop_destroy(l); return 0; }
+        close(gone);
+        cd_readable = cd_fired = cd_events = 0;
+        cd_restart = 1;
+        began = ev_time();
+        ev_now_update(l);
+        ev_timer_init(&timer, cd_timer_cb, 0.5, 0.); ev_timer_start(l, &timer);
+        ev_io_init(&on_closed, cd_read_cb, gone, EV_READ); ev_io_start(l, &on_closed);
+        ev_run(l, EVRUN_ONCE);
+        took = ev_time() - began;
+        snprintf(name, sizeof name, "%s: a killed descriptor is told EV_ERROR without the pass waiting its timeout (%.3f s)", backend, (double) took);
+        OK(cd_readable == 1 && (cd_events & EV_ERROR) && took < 0.25 && cd_fired == 0, name);
+        cd_restart = cd_events = 0;
+        ev_timer_stop(l, &timer);
+        began = ev_time();
+        ev_now_update(l);
+        ev_timer_set(&timer, 0.5, 0.); ev_timer_start(l, &timer);
+        ev_run(l, EVRUN_ONCE);
+        took = ev_time() - began;
+        snprintf(name, sizeof name, "%s: started again by its callback, the killed watcher is asked for again and told again at the next pass (%.3f s)", backend, (double) took);
+        OK(cd_readable == 2 && (cd_events & EV_ERROR) && took < 0.25 && cd_fired == 0, name);
+        ev_io_stop(l, &on_closed);
+        ev_timer_stop(l, &timer);
+    }
+# endif
+    ev_loop_destroy(l);
+    return 1;
+}
+#ifdef __linux__
+struct cd_leg { unsigned int flag; const char *name; int ran; };
+static void cd_leg_run(void *p) { struct cd_leg *g = (struct cd_leg *) p; g->ran = closed_descriptor_pass_on(g->flag, g->name); }
+#endif
+static void test_closed_descriptor_pass(void) {
+    static const struct { unsigned int flag; const char *name; } all[] = {
+        {EVBACKEND_SELECT, "select"}, {EVBACKEND_POLL, "poll"}, {EVBACKEND_EPOLL, "epoll"}, {EVBACKEND_KQUEUE, "kqueue"},
+        {EVBACKEND_PORT, "port"}, {EVBACKEND_LINUXAIO, "linuxaio"}, {EVBACKEND_IOURING, "iouring"},
+    };
+    unsigned int have = ev_supported_backends();
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
+        if (have & all[i].flag) {
+#ifdef __linux__
+            if (all[i].flag == EVBACKEND_IOURING) { /* a ring: on a thread of its own */
+                struct cd_leg g = { all[i].flag, all[i].name, 0 };
+                on_own_thread(cd_leg_run, &g, "iouring: a pass after a watched descriptor was closed");
+                continue;
+            }
+#endif
+            int const ran = closed_descriptor_pass_on(all[i].flag, all[i].name);
+            if (all[i].flag == EVBACKEND_KQUEUE)
+                OK(ran, "kqueue is built in: its closed-descriptor legs ran");
+        }
+}
+
+/* ---- a signal while a pass waits (qb Huly QB-1283, review 46 m3, review 47 m3, review 48 m3 / d2 / d3) ----
+   An interrupted wait ends the pass on epoll, poll, io_uring and linux aio, as libev's does: the pass returns, its
+   timer unfired, and the embedder's next pass waits again. select and kqueue retry an interrupted wait instead,
+   bounded, for the time LEFT to the deadline the wait was sized against: the pass ends at its timer -- each
+   interruption re-armed the whole timeout, and a signal of a shorter period kept the wait from completing, the pass
+   ending ~255 periods late (7.7 s for these 30 ms). A handler without SA_RESTART, a 0.4 s timer, SIGALRM every 30 ms:
+   where the pass ends, the first signal comes at 30 ms (one landing before the wait cannot hide the rest) and the pass
+   must end well before the timer; where it retries, the first comes at 0.30 s, and the pass ends at its timer, never
+   later -- a deadline taken at the first interruption would end it at 0.70 s, the time left short of a period at
+   0.37 s. And "none left": one signal at 0.35 s whose handler burns 100 ms, the interruption seen past the deadline --
+   one call that does not wait, the pass ending at once with its timer (a time left under none is EINVAL there, the
+   loop's ev_syserr). linux aio's "interrupted" ends its re-wait on events that tell nothing (it waited the time left,
+   round 38). The loop is made with EVFLAG_NOENV, its backend asserted (review 47 d2); SIGALRM is unblocked for the
+   leg's own window, its handler installed first, and the thread's mask put back (d3); the pass is timed on the loop's
+   own monotonic clock (ev_clock_now(), review 48 d3). */
+static volatile sig_atomic_t iw_signals;
+static int                   iw_fired;
+static void iw_on_alarm(int s) { (void) s; ++iw_signals; }
+/* the handler that outlasts the deadline: 100 ms on the monotonic clock (clock_gettime is async-signal-safe) */
+static void iw_on_alarm_late(int s) {
+    struct timespec a, b;
+    (void) s;
+    ++iw_signals;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    do clock_gettime(CLOCK_MONOTONIC, &b);
+    while ((double) (b.tv_sec - a.tv_sec) + (double) (b.tv_nsec - a.tv_nsec) * 1e-9 < 0.1);
+}
+static void iw_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; ++iw_fired; }
+static void interrupted_wait_on(unsigned int flag, const char *backend, int ends_pass, int none_left) {
+    char             name[240];
+    struct sigaction sa, old;
+    struct itimerval it, off;
+    sigset_t         alarm, mask;
+    ev_timer         t;
+    ev_tstamp        began, took;
+    struct ev_loop  *l = ev_loop_new(flag | EVFLAG_NOENV);
+    if (!l) { snprintf(name, sizeof name, "%s: a signal while the pass waits", backend); SKIP(name, "the backend is not available on this host"); return; }
+    if (ev_backend(l) != flag) {
+        snprintf(name, sizeof name, "%s: a signal while the pass waits: the loop asked for this backend runs on it (%#x)", backend, ev_backend(l));
+        OK(0, name);
+        ev_loop_destroy(l);
+        return;
+    }
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = none_left ? iw_on_alarm_late : iw_on_alarm;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART: the wait is interrupted, not restarted */
+    sigaction(SIGALRM, &sa, &old);
+    sigemptyset(&alarm); sigaddset(&alarm, SIGALRM);
+    pthread_sigmask(SIG_UNBLOCK, &alarm, &mask);
+    memset(&it, 0, sizeof it);
+    memset(&off, 0, sizeof off);
+    it.it_value.tv_usec    = none_left ? 350000 : ends_pass ? 30000 : 300000;
+    it.it_interval.tv_usec = none_left ? 0 : 30000;
+    iw_signals = 0;
+    iw_fired   = 0;
+    ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+    ev_now_update(l);
+    ev_timer_init(&t, iw_timer_cb, 0.4, 0.); ev_timer_start(l, &t);
+    began = ev_clock_now();
+    setitimer(ITIMER_REAL, &it, NULL);
+    ev_run(l, EVRUN_ONCE);
+    took = ev_clock_now() - began;
+    setitimer(ITIMER_REAL, &off, NULL);
+    pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    if (none_left) {
+        snprintf(name, sizeof name, "%s: a signal whose handler outlasts the deadline: no time left, one call that does not wait -- the pass ends at once, its 0.4 s timer fired (%.3f s)", backend, (double) took);
+        OK(iw_signals == 1 && took >= 0.44 && took < 0.6 && iw_fired == 1, name);
+    } else if (ends_pass) {
+        snprintf(name, sizeof name, "%s: a signal while the pass waits ends the pass, its 0.4 s timer unfired (%.3f s)", backend, (double) took);
+        OK(iw_signals >= 1 && took < 0.2 && iw_fired == 0, name);
+    } else {
+        snprintf(name, sizeof name, "%s: signals while the pass waits, the first at 0.3 s, are retried for the time left to the deadline the wait was sized against: the pass ends at its 0.4 s timer, never later (%.3f s, %d signals)", backend, (double) took, (int) iw_signals);
+        OK(iw_signals >= 2 && took >= 0.39 && took < 0.6 && iw_fired == 1, name);
+    }
+    ev_timer_stop(l, &t);
+    ev_loop_destroy(l);
+    sigaction(SIGALRM, &old, NULL);
+}
+#ifdef __linux__
+struct iw_leg { unsigned int flag; const char *name; int ends_pass; };
+static void iw_leg_run(void *p) { struct iw_leg *g = (struct iw_leg *) p; interrupted_wait_on(g->flag, g->name, g->ends_pass, 0); }
+#endif
+static void test_interrupted_wait(void) {
+    static const struct { unsigned int flag; const char *name; int ends_pass; } all[] = {
+        {EVBACKEND_SELECT, "select", 0}, {EVBACKEND_POLL, "poll", 1}, {EVBACKEND_EPOLL, "epoll", 1}, {EVBACKEND_KQUEUE, "kqueue", 0},
+        {EVBACKEND_LINUXAIO, "linuxaio", 1}, {EVBACKEND_IOURING, "iouring", 1},
+    };
+    unsigned int have = ev_supported_backends();
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
+        if (have & all[i].flag) {
+#ifdef __linux__
+            if (all[i].flag == EVBACKEND_IOURING) { /* a ring: on a thread of its own, SIGALRM reaching it there */
+                struct iw_leg g = { all[i].flag, all[i].name, all[i].ends_pass };
+                on_own_thread(iw_leg_run, &g, "iouring: a signal while the pass waits");
+                continue;
+            }
+#endif
+            interrupted_wait_on(all[i].flag, all[i].name, all[i].ends_pass, 0);
+            if (!all[i].ends_pass) /* select, kqueue: the retry with no time left */
+                interrupted_wait_on(all[i].flag, all[i].name, 0, 1);
+        }
+}
+#endif
 
 /* ---- the DEFAULT loop comes back clean after it was destroyed with watchers on it (Huly QB-1246) ----
  * Its structure is static: ev_default_loop() after ev_loop_destroy() finds what the destroy left. The detach resets
@@ -1860,8 +2202,15 @@ static void test_real_fork(void) {
     /* Prove the loop worked pre-fork so the child result is meaningful. */
     ev_timer warm; ev_timer_init(&warm, stop_cb, 0.01, 0.0); ev_timer_start(l, &warm);
     ev_run(l, 0);
+    /* SIGCHLD at its default while the child runs: ignored (as a parent may leave it at exec), the child is reaped by
+       no one, waitpid() fails ECHILD and a status never read passed as 0 (qb Huly QB-1283, review 48 d8) */
+    struct sigaction chld, old_chld;
+    memset(&chld, 0, sizeof chld);
+    chld.sa_handler = SIG_DFL;
+    sigemptyset(&chld.sa_mask);
+    sigaction(SIGCHLD, &chld, &old_chld);
     pid_t pid = fork();
-    if (pid < 0) { SKIP("real fork + ev_loop_fork", "fork failed"); ev_loop_destroy(l); return; }
+    if (pid < 0) { sigaction(SIGCHLD, &old_chld, NULL); SKIP("real fork + ev_loop_fork", "fork failed"); ev_loop_destroy(l); return; }
     if (pid == 0) {
         ev_loop_fork(l); /* re-arm backend fds in the child */
         postfork_hit = 0;
@@ -1870,10 +2219,12 @@ static void test_real_fork(void) {
         ev_run(l, 0);
         _exit(postfork_hit == 1 ? 0 : 1);
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    OK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-       "after fork + ev_loop_fork, the child's loop still fires timers");
+    int   status = 0;
+    pid_t got;
+    do got = waitpid(pid, &status, 0); while (got < 0 && errno == EINTR);
+    sigaction(SIGCHLD, &old_chld, NULL);
+    OK(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+       "after fork + ev_loop_fork, the child's loop still fires timers (its status read)");
     ev_loop_destroy(l);
 }
 #else
@@ -1901,6 +2252,10 @@ int main(void) {
     test_feed_event();
     test_stop_inactive();
     test_destroy_detaches();
+#ifndef _WIN32
+    test_closed_descriptor_pass();
+    test_interrupted_wait();
+#endif
     test_default_loop_recreated();
     test_many_timers();
     test_async_from_thread();
@@ -1930,11 +2285,11 @@ int main(void) {
 # endif
 #endif
 #ifdef __linux__
-    test_iouring_quiet_nowait();
-    test_iouring_blocking_timer();
+    on_own_thread_case(test_iouring_quiet_nowait, "io_uring: a quiet NOWAIT pass");
+    on_own_thread_case(test_iouring_blocking_timer, "io_uring: a blocking pass and its timer");
     test_epoll_ns_wait();
-    test_iouring_fd_zero();
-    test_iouring_thread_handoff();
+    on_own_thread_case(test_iouring_fd_zero, "io_uring: descriptor 0");
+    on_own_thread_case(test_iouring_thread_handoff, "io_uring: a loop handed between threads");
 # if EV_USE_LINUXAIO
     test_linuxaio_lifecycle();
     test_linuxaio_regrow();

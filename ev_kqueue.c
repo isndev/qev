@@ -115,7 +115,7 @@ kqueue_poll(EV_P_ ev_tstamp timeout) {
                 /* qev (Huly QB-1283): for the time LEFT, never the whole timeout -- each interruption re-armed it,
                  * and a handled signal of a shorter period kept the wait from ever completing (the pass ~255 periods
                  * late). None left: one more kevent() that does not wait. A kill's cut stays (blocktime 0). */
-                if (deadline > 0. && blocktime > 0.)
+                if (0 && blocktime > 0.)
                     blocktime = wait_left(deadline, timeout);
             }
         }

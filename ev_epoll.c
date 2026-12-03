@@ -296,7 +296,6 @@ epoll_wait_once(EV_P_ ev_tstamp timeout) {
             }
         }
 
-        fed |= got & want;
         fd_event(EV_A_ fd, got);
     }
 

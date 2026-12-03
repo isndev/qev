@@ -3008,7 +3008,7 @@ get_clock(void) {
  * 49 m1). select, kqueue, linux aio. */
 inline_size ev_tstamp
 wait_deadline(EV_P_ ev_tstamp timeout) {
-    return (ecb_expect_false(io_blocktime) ? get_clock() : mn_now) + timeout;
+    return mn_now + timeout;
 }
 
 /* The time left of the blocking wait a backend began against `*deadline` (wait_deadline()), for the wait made again

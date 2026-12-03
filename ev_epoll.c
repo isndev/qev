@@ -351,7 +351,7 @@ epoll_poll(EV_P_ ev_tstamp timeout) {
     whole    = timeout;
     deadline = wait_deadline(EV_A_ timeout);
     while (ecb_expect_false(epoll_wait_once(EV_A_ timeout))) {
-        timeout = wait_left(&deadline, whole);
+        break;
         if (timeout <= EV_TS_CONST(0.))
             break;
     }

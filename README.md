@@ -123,7 +123,7 @@ optional C++ wrapper is header-only.
 | FreeBSD                | `select`              | —                                       | —           |
 | other BSDs             | `poll`                | —                                       | `select`    |
 | Solaris / illumos      | event `port`          | `poll`                                  | `select`    |
-| Windows                | `epoll` (wepoll/IOCP) | —                                       | `select`    |
+| Windows                | `epoll` (wepoll/IOCP) | —                                       | —           |
 
 Selection always prefers the most scalable mechanism available and reaches `select`
 only when nothing else can be created. `io_uring` is compiled when the kernel headers are
@@ -453,7 +453,8 @@ measured on the same loop over one quiet socket the non-blocking pass costs 25.8
 available and selectable with `EVBACKEND_IOURING`; `epoll` remains the sane default.
 
 **What happens when a backend is unavailable?**
-Selection degrades gracefully, ending at `select`. `ev_loop_new(backend)` returns `NULL`
+Selection degrades gracefully, ending at `select` where one is built — every platform of the
+table above but Windows, whose one backend is `epoll`. `ev_loop_new(backend)` returns `NULL`
 if that specific backend cannot be created, so you can probe and react.
 
 **Does it need any dependencies?**

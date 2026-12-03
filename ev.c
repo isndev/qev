@@ -3023,7 +3023,6 @@ wait_left(ev_tstamp *deadline, ev_tstamp whole) {
     ev_tstamp const left = *deadline - now;
 
     if (ecb_expect_false(left > whole)) { /* a wall clock stepped back: the step absorbed, once */
-        *deadline = now + whole;
         return whole;
     }
 

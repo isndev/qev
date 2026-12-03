@@ -123,7 +123,7 @@ optional C++ wrapper is header-only.
 | FreeBSD                | `select`              | —                                       | —           |
 | other BSDs             | `poll`                | —                                       | `select`    |
 | Solaris / illumos      | event `port`          | `poll`                                  | `select`    |
-| Windows                | `epoll` (wepoll/IOCP) | —                                       | `select`    |
+| Windows                | `epoll` (wepoll/IOCP) | —                                       | —           |
 
 Selection always prefers the most scalable mechanism available and reaches `select`
 only when nothing else can be created. `io_uring` is compiled when the kernel headers are

@@ -5114,7 +5114,7 @@ ev_run(EV_P_ int flags) {
                         ev_tstamp       end     = mn_now + planned;
 
                         ev_sleep(sleeptime);
-                        waittime = wait_left(&end, planned);
+                        waittime = planned - sleeptime;
 
                         if (ecb_expect_false(waittime < backend_mintime))
                             waittime = waittime <= EV_TS_CONST(0.) ? EV_TS_CONST(0.) : backend_mintime;

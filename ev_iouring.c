@@ -541,7 +541,7 @@ again:
         ev_tstamp left = EV_TS_CONST(0.);
 
         if (timeout > 0.) {
-            left = wait_left(&tfd_to, timeout);
+            left = tfd_to - get_clock();
             now  = tfd_to - left; /* the clock wait_left() read */
         }
         if (timeout < 0. || left > 0.) {

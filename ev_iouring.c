@@ -519,7 +519,7 @@ again:
            timerfd: the time left to this pass's own deadline decides. A sleep that deadline ended leaves none, and so
            does the timerfd's expiry when it was armed for it; armed for an earlier pass's, it leaves the rest. */
         now = get_clock();
-        if (timeout < 0. || tfd_to > now) {
+        if (timeout < 0. || (iouring_tfd_to < EV_TSTAMP_HUGE && iouring_tfd_to > now)) {
             if (tfd_fired && timeout > 0.) {
                 /* The timerfd expired before this pass's deadline: armed again, for it, and its poll -- one-shot,
                  * spent with the expiry -- submitted again here, since fd_reify, which the drain asked for, runs only

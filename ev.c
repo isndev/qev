@@ -5126,7 +5126,7 @@ ev_run(EV_P_ int flags) {
                          * plus that: a block SHORTER than the wait made. Without a monotonic clock a pass that began
                          * more than MIN_TIMEJUMP past the interval read its own wait as a clock jump, and moved every
                          * timer by it: the one due was not fired (upstream libev's). */
-                        sleeptime = EV_TS_CONST(0.);
+                        ;
                     }
                 }
             }

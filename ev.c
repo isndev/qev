@@ -5119,7 +5119,7 @@ ev_run(EV_P_ int flags) {
                         if (ecb_expect_false(waittime < backend_mintime))
                             waittime = waittime <= EV_TS_CONST(0.) ? EV_TS_CONST(0.) : backend_mintime;
 
-                        sleeptime = planned - waittime; /* with waittime, the planned block: time_update's below */
+                        ;
                     } else {
                         /* qev (qb Huly QB-1283, review 51 d2): a sleep not taken is none. It was left as computed --
                          * under 0 by the time the pass began past the interval --, and time_update below took the wait

@@ -31,6 +31,13 @@
  *   7. Several watchers on one SOCKET (QB-317): stopping one leaves the other
  *      registered with wepoll, and the last one stopped and restarted before
  *      the next pass is registered again.
+ *   9. A watcher stopped on a SOCKET (QB-1283): the next blocking pass waits
+ *      for its timer -- a byte told before the stop and left unread, a byte
+ *      that arrives after it, a quiet socket -- against a pass that watched
+ *      no socket; the last watcher's stop takes the socket out of wepoll at
+ *      once (QB-317), so no stale event reaches the backend here, round 52's
+ *      loop included: pinned, and what wepoll's own wait made again adds
+ *      (the cancelled poll's completion) measured.
  *
  * HOW A SOCKET REACHES THE LOOP, AND WHY EVERY VERDICT CHECKS EV_ERROR. A win32
  * ev_io names its socket through ev_io_init_sock / ev_io_set_sock (the handle
@@ -56,6 +63,7 @@
 
 #include <qev/ev.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -396,6 +404,115 @@ static void test_destroy_detaches_sockets(void) {
     closesocket(a); closesocket(b);
 }
 
+/* ---- 9. a watcher stopped on a SOCKET: the next blocking pass waits for its timer (qb Huly QB-1283, review 52 m3,
+   review 53 m5) ----
+   On Linux epoll_modify() ignores a removal: a stopped descriptor that stays ready stays in the kernel's set, the next
+   wait returned at once with its event, fed to nobody, and round 52's loop ended the pass there (test-loops' legs).
+   Over wepoll ev_io_stop() takes the LAST watcher's socket out of the set at once (QB-317, ev.c's ev_io_stop()): no
+   stale event reaches the backend, and the pass waits for its timer at every state -- measured in round 54, round 52's
+   loop included, under MSVC and clang-cl: no pass returned at once, one wait each. Pinned here, ten times each, one
+   EVRUN_ONCE with a 100 ms timer after the watcher on a loopback TCP pair was stopped: its byte told before the stop
+   and left unread (SR_TOLD); a byte that arrives after the stop, the backend's poll submitted before it (SR_LATE); a
+   QUIET socket (SR_QUIET); and, as the baseline, a pass that watched no socket (SR_NONE). The stop's removal cancels
+   wepoll's pending AFD poll, and that completion, which brings no event, comes in the next wait: wepoll waits again
+   for the rest (on GetTickCount64, 15.6 ms resolution) -- what that adds is printed, each leg's median against the
+   baseline's. The loop's release callback counts the waits. select, where the build has it, as a control. */
+enum { SR_NONE, SR_QUIET, SR_TOLD, SR_LATE };
+static int  sr_told, sr_error, sr_waits;
+static void sr_cb(struct ev_loop *l, ev_io *w, int r) { (void)l; (void)w; if (r & EV_ERROR) ++sr_error; else ++sr_told; }
+static void sr_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void)l; (void)w; (void)r; }
+static void sr_on_release(struct ev_loop *l) { (void)l; ++sr_waits; }
+static double sr_seconds(void) {
+    LARGE_INTEGER frequency, count;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&count);
+    return (double)count.QuadPart / (double)frequency.QuadPart;
+}
+/* one pass with a 100 ms timer after a watcher on a socket was stopped -- a byte sent after the stop (SR_LATE), told
+   once and its byte left unread (SR_TOLD), nothing to read (SR_QUIET) -- or with no watcher ever started (SR_NONE, the
+   baseline): 1 and *took, *waits; under 0 when the case could not be set up */
+static int sr_pass(unsigned int backend, int mode, double *took, int *waits) {
+    SOCKET a, b;
+    if (tcp_pair(&a, &b)) return -1;
+    struct ev_loop *l = ev_loop_new(backend);
+    if (!l || ev_backend(l) != backend) { if (l) ev_loop_destroy(l); closesocket(a); closesocket(b); return -2; }
+    int r = 1;
+    sr_told = sr_error = 0;
+    ev_io w; ev_io_init_sock(&w, sr_cb, b, EV_READ);
+    if (mode != SR_NONE) ev_io_start(l, &w);
+    if (mode == SR_TOLD) {
+        send(a, "x", 1, 0);
+        if (!wait_readable(b)) r = -3;
+        for (int i = 0; r == 1 && i < 2000 && sr_told == 0 && sr_error == 0; ++i) { /* told once: through the port */
+            ev_run(l, EVRUN_NOWAIT);
+            if (sr_told == 0) Sleep(1);
+        }
+        if (r == 1 && (sr_told != 1 || sr_error)) r = -4;
+    } else
+        ev_run(l, EVRUN_NOWAIT); /* the backend learns it, its poll submitted: nothing to read yet */
+    if (r == 1) {
+        if (mode != SR_NONE) ev_io_stop(l, &w); /* the last watcher: out of wepoll's set at once (QB-317) */
+        if (mode == SR_LATE) { /* after the stop: a set that kept the socket would tell it; the stop cancelled it */
+            send(a, "x", 1, 0);
+            if (!wait_readable(b)) r = -3;
+        }
+    }
+    if (r == 1) {
+        ev_timer t;
+        ev_timer_init(&t, sr_timer_cb, 0.1, 0.0);
+        sr_waits = 0;
+        ev_set_loop_release_cb(l, sr_on_release, 0);
+        ev_now_update(l);
+        double const began = sr_seconds();
+        ev_timer_start(l, &t);
+        ev_run(l, EVRUN_ONCE);
+        *took = sr_seconds() - began;
+        ev_set_loop_release_cb(l, 0, 0);
+        *waits = sr_waits;
+        ev_timer_stop(l, &t);
+        if (sr_told != (mode == SR_TOLD ? 1 : 0) || sr_error) r = -4; /* a stopped watcher told, or killed */
+    }
+    if (ev_is_active(&w)) ev_io_stop(l, &w);
+    ev_loop_destroy(l);
+    closesocket(a); closesocket(b);
+    return r;
+}
+static int sr_compare(const void *x, const void *y) {
+    double const a = *(const double *)x, b = *(const double *)y;
+    return a < b ? -1 : a > b;
+}
+#define SR_RUNS 10
+static void test_stopped_readable_socket(unsigned int backend, const char *name) {
+    static char const *const leg[] = {"no socket watched (the baseline)", "a watcher stopped on a QUIET socket",
+                                      "a watcher stopped on a SOCKET whose byte it was told, left unread",
+                                      "a watcher stopped on a SOCKET, a byte arriving after the stop"};
+    double took[4][SR_RUNS];
+    int    at_once[4] = {0}, waits_min[4], waits_max[4] = {0}, setup = 1;
+    char   text[512];
+    for (int m = 0; m < 4; ++m) waits_min[m] = 1 << 30;
+    for (int i = 0; i < SR_RUNS && setup == 1; ++i)
+        for (int m = SR_LATE; m >= SR_NONE && setup == 1; --m) { /* interleaved: a drift of the host meets every leg */
+            int waits = 0;
+            setup = sr_pass(backend, m, &took[m][i], &waits);
+            if (setup != 1) break;
+            if (took[m][i] < 0.05) ++at_once[m];
+            if (waits < waits_min[m]) waits_min[m] = waits;
+            if (waits > waits_max[m]) waits_max[m] = waits;
+        }
+    if (setup != 1) {
+        snprintf(text, sizeof text, "%s: a watcher stopped on a SOCKET: the case could not be set up (%d: -1 pair, -2 loop, -3 byte, -4 told)", name, setup);
+        OK(0, text);
+        return;
+    }
+    for (int m = 0; m < 4; ++m) qsort(took[m], SR_RUNS, sizeof took[m][0], sr_compare);
+    for (int m = SR_LATE; m >= SR_NONE; --m) {
+        snprintf(text, sizeof text, "%s: %s: the next blocking pass waits for its 100 ms timer (%d of %d returned at once; the pass %.1f / %.1f / %.1f ms min / median / max, %d to %d waits; %+.1f ms at the median against the baseline)",
+                 name, leg[m], at_once[m], SR_RUNS, took[m][0] * 1e3, took[m][SR_RUNS / 2] * 1e3, took[m][SR_RUNS - 1] * 1e3, waits_min[m], waits_max[m],
+                 (took[m][SR_RUNS / 2] - took[SR_NONE][SR_RUNS / 2]) * 1e3);
+        OK(at_once[m] == 0 && waits_min[m] >= 1, text);
+    }
+}
+
 int main(void) {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -426,16 +543,19 @@ int main(void) {
     test_nopoll_socket();
     test_shared_socket();
     test_destroy_detaches_sockets();
+    test_stopped_readable_socket(EVBACKEND_EPOLL, "wepoll");
+    if (ev_supported_backends() & EVBACKEND_SELECT)
+        test_stopped_readable_socket(EVBACKEND_SELECT, "select");
 
     printf("\n== wepoll: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
     WSACleanup();
 
-    /* All twenty-one checks are unconditional on Windows (read 3, modify 2, half-close 1,
-       64 pairs 1, accept 1, NOPOLL 5, shared socket 4, the destroyed loop 4 -- the first five cases' checks measured
-       nothing until QB-194, see the header); a run that skipped its way to zero measured nothing
-       and must not read as a pass. */
-    if (g_run < 21) {
-        printf("== FAIL: only %d checks ran; all 21 are unconditional on Windows ==\n", g_run);
+    /* Twenty-five checks are unconditional on Windows (read 3, modify 2, half-close 1,
+       64 pairs 1, accept 1, NOPOLL 5, shared socket 4, the destroyed loop 4, a watcher stopped on a socket 4 -- the
+       first five cases' checks measured nothing until QB-194, see the header -- and select's four where the build has
+       it); a run that skipped its way to zero measured nothing and must not read as a pass. */
+    if (g_run < 25) {
+        printf("== FAIL: only %d checks ran; all 25 are unconditional on Windows ==\n", g_run);
         return 1;
     }
     return g_fail ? 1 : 0;

@@ -406,7 +406,7 @@ linuxaio_get_events(EV_P_ ev_tstamp timeout) {
     ev_tstamp       deadline      = 0.;
     /* a blocking pass, the embedded epoll set's watcher not pending as it begins: a parse that told one completion and
        left that watcher pending told the set's poll alone, which tells as its drain says (linuxaio_epoll_tells()) */
-    int const       epoll_check   = timed && !ev_is_pending(&linuxaio_epoll_w);
+    int const       epoll_check   = timed;
 
     if (ecb_expect_true(ringbuf_valid)) {
         /* if the ring buffer has any events that tell something, we don't wait or call the kernel at all */

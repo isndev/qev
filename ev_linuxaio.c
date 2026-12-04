@@ -411,7 +411,7 @@ linuxaio_get_events(EV_P_ ev_tstamp timeout) {
     if (ecb_expect_true(ringbuf_valid)) {
         /* if the ring buffer has any events that tell something, we don't wait or call the kernel at all */
         told = linuxaio_get_events_from_ring(EV_A);
-        if (ecb_expect_false(told == 1 && epoll_check && ev_is_pending(&linuxaio_epoll_w)))
+        if (ecb_expect_false(told >= 1 && epoll_check && ev_is_pending(&linuxaio_epoll_w)))
             told = linuxaio_epoll_tells(EV_A);
         if (told)
             return;

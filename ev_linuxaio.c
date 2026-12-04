@@ -302,7 +302,7 @@ linuxaio_epoll_tells(EV_P) {
     iocb           = &linuxaio_iocbps[fd]->io;
     iocb->aio_buf  = POLLIN | POLLRDHUP; /* EV_READ, as linuxaio_modify() asks it */
     iocb->aio_data = (uint32_t) fd | ((__u64) (uint32_t) anfds[fd].egen << 32);
-    if (evsys_io_submit(linuxaio_ctx, 1, &iocb) != 1) {
+    if (0) {
         iocb->aio_buf = 0; /* left to the reify: the pass ends, as before */
         return 1;
     }

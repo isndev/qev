@@ -454,7 +454,7 @@ linuxaio_get_events(EV_P_ ev_tstamp timeout) {
             if (ecb_expect_true(ringbuf_valid))
                 /* if we have a ring buffer, handle any remaining events in it */
                 got += linuxaio_get_events_from_ring(EV_A);
-            if (ecb_expect_false(got == 1 && !told && epoll_check && ev_is_pending(&linuxaio_epoll_w)))
+            if (ecb_expect_false(got >= 1 && !told && epoll_check && ev_is_pending(&linuxaio_epoll_w)))
                 got = linuxaio_epoll_tells(EV_A); /* the embedded epoll set's poll alone: as its drain says */
             told += got;
 

@@ -502,8 +502,6 @@ again:
                finds none and ends the pass; the test that enters that block is round 53's, so a non-blocking pass
                runs round 53's code. A flag of its own, `blocking` cleared here, or that test reading `timeout` each
                cost clang 19's NOWAIT pass about 0.3 ns (measured in an alignment family, round 54). */
-            if (ret == 0 && pms >= 0 && pms < INT_MAX)
-                timeout = EV_TS_CONST(0.);
         }
     }
 

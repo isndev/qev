@@ -123,7 +123,7 @@ optional C++ wrapper is header-only.
 | FreeBSD                | `select`              | —                                       | —           |
 | other BSDs             | `poll`                | —                                       | `select`    |
 | Solaris / illumos      | event `port`          | `poll`                                  | `select`    |
-| Windows                | `epoll` (wepoll/IOCP) | —                                       | `select`    |
+| Windows                | `epoll` (wepoll/IOCP) | —                                       | —           |
 
 Selection always prefers the most scalable mechanism available and reaches `select`
 only when nothing else can be created. `io_uring` is compiled when the kernel headers are
@@ -198,7 +198,7 @@ The backends:
   against 28.3 because a deadline timerfd was re-armed at "now" on every poll; it now costs
   25.8.
 - **Real native Windows support** — `epoll` via IOCP/wepoll with a thread-safe
-  `SOCKET ↔ fd` registry, five wepoll fixes of our own, a wepoll test suite that runs
+  `SOCKET ↔ fd` registry, six wepoll fixes of our own, a wepoll test suite that runs
   through wepoll rather than around it, and the loop's clocks on
   `QueryPerformanceCounter` instead of the 15.6 ms system tick.
 - **`kqueue` on macOS and NetBSD** instead of `select`: no `FD_SETSIZE` ceiling,
@@ -214,6 +214,11 @@ The loop's contract:
   the wake-up handshake with a full fence and polled a backend with nothing to poll; a
   timers-only loop now passes in 22 ns where it took 51, and a loop with no fd watcher pays
   no backend poll at all.
+- **A blocking pass that ends at its timer.** A wait that returns with nothing to tell — a
+  stopped watcher's stale event, a completion that fed no watcher, an io collect interval's
+  sleep cut short, a Windows `GetQueuedCompletionStatusEx()` that returned before its
+  time-out — is made again for what the deadline leaves, so an `EVRUN_ONCE` pass with
+  nothing ready ends with its timer fired, on Windows too.
 - **An embedder-supplied clock** (`ev_now_set`) and a pass that reads the clock once.
 - **Watcher counts the embedder can read without a call** (`ev_io_count_addr`,
   `ev_timer_count_addr`, `ev_periodic_count_addr`, `ev_active_count_addr`,
@@ -453,7 +458,8 @@ measured on the same loop over one quiet socket the non-blocking pass costs 25.8
 available and selectable with `EVBACKEND_IOURING`; `epoll` remains the sane default.
 
 **What happens when a backend is unavailable?**
-Selection degrades gracefully, ending at `select`. `ev_loop_new(backend)` returns `NULL`
+Selection degrades gracefully, ending at `select` where one is built — every platform of the
+table above but Windows, whose one backend is `epoll`. `ev_loop_new(backend)` returns `NULL`
 if that specific backend cannot be created, so you can probe and react.
 
 **Does it need any dependencies?**

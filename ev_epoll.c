@@ -332,7 +332,7 @@ epoll_wait_once(EV_P_ ev_tstamp timeout, int *told) {
     /* nothing to invoke: events that fed nothing ended the wait, or it was not made at all -- the epoll_eperms list,
        emptied above of what no watcher wants any more */
     *told = fed || postfork;
-    return !fed && (eventcnt || forced) && !postfork;
+    return !fed && (eventcnt || forced);
 }
 
 static void

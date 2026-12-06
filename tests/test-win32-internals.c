@@ -23,6 +23,11 @@
  *      next release wrote through it. The oracle is the heap itself: every capacity the registry
  *      announces must fit the block it points to (_msize). Then an acquire under a failing
  *      allocator: -1 / ENOMEM, and nothing consumed.
+ *   3. wepoll's counter conversions (Huly QB-1283). port_wait() sizes a timed wait in counter
+ *      ticks and what is left of it in milliseconds, each rounded UP: a wait left part of a
+ *      millisecond must wait 1, never 0 -- a wait that no longer blocks, and the loop spins to its
+ *      deadline. ev.c includes ev_epoll.c, which includes wepoll.c on Windows, so the conversions
+ *      are here, asserted at the frequencies a counter is met at.
  *
  * Registered by CMake only on WIN32.
  */
@@ -226,6 +231,34 @@ static void test_registry_acquire_fails(void) {
        "control: an acquire whose entry cannot be allocated fails with ENOMEM, returns its index, and the retry succeeds");
 }
 
+/* ---- 3. wepoll's counter conversions, rounded up (QB-1283) ---- */
+
+/* The frequency is set to each value a counter runs at -- 10 MHz (the hosts measured), the ACPI PM timer's
+   3 579 545 Hz, 2.4 GHz (a counter at a TSC's rate) -- and this process's put back after; port_global_init() is not
+   called (it would call the double of QueryPerformanceFrequency, whose one cold start section 1 counts). */
+static void test_qpc_conversions(void) {
+    static const uint64_t freq[] = {10000000u, 3579545u, 2400000000u};
+    uint64_t const        saved  = port__qpc_frequency;
+    char                  name[200];
+    size_t                i;
+    for (i = 0; i < sizeof freq / sizeof freq[0]; ++i) {
+        uint64_t const f = freq[i];
+        port__qpc_frequency = f;
+        printf("        at %llu Hz: qpc_to_ms(1) = %lu, qpc_to_ms(%llu) = %lu, ms_to_qpc(1) = %llu\n", (unsigned long long) f,
+               (unsigned long) port__qpc_to_ms(1), (unsigned long long) (f / 1000 + 1), (unsigned long) port__qpc_to_ms(f / 1000 + 1),
+               (unsigned long long) port__ms_to_qpc(1));
+        snprintf(name, sizeof name, "at %llu Hz, one tick left is a wait of 1 ms, never 0", (unsigned long long) f);
+        OK(port__qpc_to_ms(1) == 1, name);
+        snprintf(name, sizeof name, "at %llu Hz, a millisecond and one tick (%llu ticks) is a wait of 2 ms", (unsigned long long) f,
+                 (unsigned long long) (f / 1000 + 1));
+        OK(port__qpc_to_ms(f / 1000 + 1) == 2, name);
+        snprintf(name, sizeof name, "at %llu Hz, a time-out of 1 ms is %llu ticks, never fewer", (unsigned long long) f,
+                 (unsigned long long) ((f + 999) / 1000));
+        OK(port__ms_to_qpc(1) == (f + 999) / 1000, name);
+    }
+    port__qpc_frequency = saved;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0); /* a red run on an unsound registry may die: keep every line printed so far */
     printf("qev Windows internals (white-box, ev %d.%d)\n", ev_version_major(), ev_version_minor());
@@ -234,14 +267,15 @@ int main(void) {
     test_registry_first_growth();
     test_registry_later_growth();
     test_registry_acquire_fails();
+    test_qpc_conversions();
 
     printf("\n== win32-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
 
-    /* Ten checks are unconditional (clock 3, first growth 2, later growth 2, acquire 3): a SKIP
-       above follows a FAIL, or a thread that could not be created. A passing run below ten
-       measured less than it claims. */
-    if (!g_fail && g_run < 10) {
-        printf("== FAIL: only %d checks ran; 10 are unconditional ==\n", g_run);
+    /* Nineteen checks are unconditional (clock 3, first growth 2, later growth 2, acquire 3,
+       conversions 9): a SKIP above follows a FAIL, or a thread that could not be created. A
+       passing run below nineteen measured less than it claims. */
+    if (!g_fail && g_run < 19) {
+        printf("== FAIL: only %d checks ran; 19 are unconditional ==\n", g_run);
         return 1;
     }
     return g_fail ? 1 : 0;

@@ -410,25 +410,25 @@ static void test_destroy_detaches_sockets(void) {
 }
 
 /* ---- 9. a watcher stopped on a SOCKET: the next blocking pass makes one wait and ends at its timer (qb Huly
-   QB-1283, review 52 m3, review 53 m5, review 54 d3 and m2, review 55 m2) ----
+   QB-1283) ----
    On Linux epoll_modify() ignores a removal: a stopped descriptor that stays ready stays in the kernel's set, the next
-   wait returned at once with its event, fed to nobody, and round 52's loop ended the pass there (test-loops' legs).
+   wait returned at once with its event, fed to nobody, and qev 5.2's loop ended the pass there (test-loops' legs).
    Over wepoll ev_io_stop() takes the LAST watcher's socket out of the set at once (QB-317, ev.c's ev_io_stop()), so no
    stale event reaches the backend: one wait per pass, where a socket kept in the set has its event answered by
    ev_epoll.c's wait made again -- two (QB-317's removal deleted, this case reads two). Asserted here, ten passes each,
    one EVRUN_ONCE with a 100 ms timer after the watcher on a loopback TCP pair was stopped -- its byte told before the
    stop and left unread (SR_TOLD); a byte that arrives after the stop, the backend's poll submitted before it (SR_LATE);
    a QUIET socket (SR_QUIET); and, as the baseline, a pass that watched no socket (SR_NONE): one wait per pass (the
-   loop's release callback counts them), none returned at once, and the timer FIRED in its pass. Until review 55 a
+   loop's release callback counts them), none returned at once, and the timer FIRED in its pass. Through qev 5.2 a
    pass could end before its timer was due -- after a byte arrived on the stopped socket, the baseline too:
    GetQueuedCompletionStatusEx returned before its time-out (seen up to 9.3 ms early on a 100 ms one, the mechanism not
    established), and wepoll took that for its deadline. wepoll's port_wait() now waits again, after any return that
    brought no event, until the performance counter reaches its deadline -- inside the loop's one wait. What its waits
    made again add is printed, each leg's median against the baseline's; and each leg's median is BOUNDED, under
-   SR_MEDIAN_BOUND_MS (review 56 d6): the baseline waits through the same port_wait(), so only an absolute bound sees a
+   SR_MEDIAN_BOUND_MS: the baseline waits through the same port_wait(), so only an absolute bound sees a
    wait that goes past its deadline. 160 ms is the timer's 100, a system tick (15.6 ms) for the call's own granularity
    and one for a wait made again -- which asks at most a millisecond more than is left --, and 28 ms for a loaded host:
-   round 56's final runs read every pass between 101.7 and 128.6 ms (1600 a compiler, MSVC and clang-cl), and a wait
+   runs of this code read every pass between 101.7 and 128.6 ms (1600 a compiler, MSVC and clang-cl), and a wait
    to twice its deadline reads about 200. qev's Windows builds have no select backend (CMakeLists.txt). */
 #define SR_MEDIAN_BOUND_MS 160.0
 enum { SR_NONE, SR_QUIET, SR_TOLD, SR_LATE };

@@ -60,10 +60,10 @@ static void stop_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; e
    is in when it arrives, 10 to 50 ms later, if the kernel does not restart it -- epoll_wait and io_getevents return
    EINTR, and the pass ends there, as libev's does. By construction the MAIN thread never uses a ring: every io_uring
    leg and case runs on a thread of its own, joined before the next check, and the loops it embeds elsewhere are never
-   io_uring's (review 47 m1). A helper's own waits are its io_uring loop's, made before the ring is torn down -- and
+   io_uring's. A helper's own waits are its io_uring loop's, made before the ring is torn down -- and
    io_uring's wait is poll(2), which the kernel restarts. SIGALRM is blocked here while a helper runs, so that a signal
-   meant for it reaches it; a leg that wants one unblocks it for its own window (qb Huly QB-1283, review 46 d10, review
-   47 d1, d3). Should the thread not be made, the check runs here, said. */
+   meant for it reaches it; a leg that wants one unblocks it for its own window (qb Huly QB-1283).
+   Should the thread not be made, the check runs here, said. */
 #ifdef __linux__
 struct own_thread_call { void (*fn)(void *); void *arg; };
 static void *own_thread_main(void *p) {
@@ -519,7 +519,7 @@ static void destroy_detaches_on(unsigned int flag, const char *backend) {
     ev_embed        emb;
     unsigned int    embeddable = ev_embeddable_backends() & ev_supported_backends();
     struct ev_loop *inner;
-    if (flag != EVBACKEND_IOURING) /* an io_uring loop only on io_uring's own leg, on a thread of its own (review 47 m1) */
+    if (flag != EVBACKEND_IOURING) /* an io_uring loop only on io_uring's own leg, on a thread of its own */
         embeddable &= ~(unsigned int) EVBACKEND_IOURING;
     inner = embeddable ? ev_loop_new(embeddable) : 0;
     if (inner && !(ev_backend(inner) & ev_embeddable_backends())) { ev_loop_destroy(inner); inner = 0; }
@@ -760,12 +760,12 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
     /* the stop made, not polled, then 20 ms -- on linux aio the cancel's event, posted by a kernel worker after
        io_cancel returns, is most often in the ring when the blocking pass begins, though nothing here holds that: a
        loaded host may post it mid-sleep, and the pass must wait either way; test-linux-internals makes each order and
-       sees it in the ring (review 39, m1). kqueue's stale removal still rides the blocking pass's own kevent(),
+       sees it in the ring. kqueue's stale removal still rides the blocking pass's own kevent(),
        io_uring's remove is submitted there too */
     ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
     msleep(20);
     began = ev_time();
-    ev_now_update(l); /* the timer counts from now, not from the loop time of the pass above (review 36, d2) */
+    ev_now_update(l); /* the timer counts from now, not from the loop time of the pass above */
     ev_timer_init(&timer, cd_timer_cb, 0.1, 0.); ev_timer_start(l, &timer);
     ev_run(l, EVRUN_ONCE);
     took = ev_time() - began;
@@ -776,7 +776,7 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
     ev_timer_stop(l, &timer);
 
     /* a ready descriptor ends a blocking pass at once: a byte in a pipe before the pass, a 0.5 s timer -- a completion
-       that tells something ends io_uring's re-wait (review 37, m3) */
+       that tells something ends io_uring's re-wait */
     {
         int fds[2];
         if (pipe(fds) != 0) { snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass", backend); SKIP(name, "pipe()"); ev_loop_destroy(l); return 0; }
@@ -797,14 +797,14 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
     }
 
     /* a watcher stopped on a descriptor that stays open and READY: the next blocking pass waits for its timer (qb Huly
-       QB-1283, review 52 m3). epoll_modify() ignores a removal, so the descriptor stayed in the kernel's set and the
+       QB-1283). epoll_modify() ignores a removal, so the descriptor stayed in the kernel's set and the
        next wait returned at once with its event, which the backend answered with the removal and fed to nobody: the
        pass ended there, its timer unfired -- once per such stop (upstream libev's). And the same on the list of the
        descriptors epoll refuses (EPERM): a regular file, always ready, made every pass non-blocking while it was on
        it, and the pass after its watcher's stop took it off and ended. A pipe holding a byte, told once and left
        unread; a file holding one octet, at its start (kqueue reports the octets past the offset); a datagram socket
-       holding one datagram it sent itself -- the shape of test-wepoll's case on Windows, where epoll is wepoll (review
-       53 m5) */
+       holding one datagram it sent itself -- the shape of test-wepoll's case on Windows, where epoll
+       is wepoll */
     {
         int                fds[2] = { -1, -1 };
         FILE              *file   = tmpfile();
@@ -852,11 +852,11 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
 # ifdef NDEBUG
     /* a pass whose changes killed a descriptor -- a watcher started on a number that is not open, the loop's contract
        broken (a build with assertions stops at it): refused, its watcher stopped and told EV_ERROR -- does not then
-       wait the pass's whole timeout before it tells the kill, on every backend (reviews 35 m1, 37 m2: kqueue's retry,
+       wait the pass's whole timeout before it tells the kill, on every backend (kqueue's retry,
        epoll's wait after its reify, linux aio's wait after a kill at submission all waited). Its callback starts it
        again, as it is, once: the next pass must ask the backend for it again and tell it again without waiting -- the
        reify saw nothing that changed and it stayed active and silent for good on epoll, kqueue, event ports, io_uring
-       and linux aio until fd_kill asked for it (review 40 m3; poll and select kept it in their sets, and told it
+       and linux aio until fd_kill asked for it (poll and select kept it in their sets, and told it
        again) */
     {
         int gone = socket(AF_INET, SOCK_DGRAM, 0);
@@ -892,7 +892,7 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
 struct cd_leg { unsigned int flag; const char *name; int ran; };
 static void cd_leg_run(void *p) { struct cd_leg *g = (struct cd_leg *) p; g->ran = closed_descriptor_pass_on(g->flag, g->name); }
 
-/* ---- epoll: a removal the kernel refuses ends the pass, its wait not made again (qb Huly QB-1283, review 53 m2) ----
+/* ---- epoll: a removal the kernel refuses ends the pass, its wait not made again (qb Huly QB-1283) ----
    A watcher stopped on a pipe's read end the kernel's set holds, then the descriptor closed while a dup keeps its file
    open -- and, in the second leg, another file put at its number: the set still holds the old file's entry, ready once
    a byte is in the pipe, and its removal is refused (EBADF: the number is closed; ENOENT: the number names a file the
@@ -978,8 +978,8 @@ static void test_closed_descriptor_pass(void) {
 #endif
 }
 
-/* ---- a signal while a pass waits (qb Huly QB-1283, review 46 m3, review 47 m3, review 48 m3 / d2 / d3, review 49
-   m1 / m2 / d6, review 50 m1 / m2 / d2 / d3, review 51 m2 / m4) ----
+/* ---- a signal while a pass waits (qb Huly
+   QB-1283) ----
    An interrupted wait ends the pass on epoll, poll, io_uring and linux aio, as libev's does: the pass returns, its
    timer unfired, and the embedder's next pass waits again. select and kqueue retry an interrupted wait instead,
    bounded, for the time LEFT to the deadline the wait was sized against: the pass ends at its timer -- each
@@ -989,8 +989,8 @@ static void test_closed_descriptor_pass(void) {
    the first comes at 0.26 s, and the pass ends at its timer, never later. On a punctual host the signals then land at
    0.26, 0.29, 0.32, 0.35 and 0.38 s and the next is due at 0.41 s, after the pass: none at the deadline itself --
    armed for 0.25 s, the sixth was due with the timer, and an interruption seen past the deadline is the next leg's
-   subject (review 49 m2). A host that delivers the first one late moves them all -- the CI's macOS runner had it at
-   0.326 s, the fourth then due at 0.416 s --, and the pass still ends at its timer (review 50 d3). The last one leaves
+   subject. A host that delivers the first one late moves them all -- the CI's macOS runner had it at
+   0.326 s, the fourth then due at 0.416 s --, and the pass still ends at its timer. The last one leaves
    0.02 s, under a period; a whole timeout re-armed at the first interruption, or a deadline taken there, would end the
    pass at 0.66 s or later. And "none left": one signal at 0.10 s whose handler returns only at 0.45 s, the
    interruption seen past the deadline -- one call that does not wait, the pass ending at once with its timer (a time
@@ -1001,40 +1001,40 @@ static void test_closed_descriptor_pass(void) {
    (1) One signal 50 ms into the wait that follows the sleep, armed from the loop's release callback as that wait
    begins: it lands inside the wait while the sleep left 50 ms of wait and more -- armed for 0.20 s from the try's
    start it landed before the wait wherever the sleep overran by 50 ms, and the CI's macOS runner's overran by up to
-   74 ms (review 50 m1); a sleep that left less (one that overran past 0.35 s) has the pass end at its timer before
-   the signal, and that try, its signal landing "never", is made again (review 51 d7). The retry waits the time left
+   74 ms; a sleep that left less (one that overran past 0.35 s) has the pass end at its timer before
+   the signal, and that try, its signal landing "never", is made again. The retry waits the time left
    and the pass ends at its timer; the loop's time plus the shortened wait was 0.25 s: the retry waited 0.05 s and the
-   pass ended there, 0.15 s early, its timer unfired (review 49 m1).
+   pass ended there, 0.15 s early, its timer unfired.
    (2) One signal at 0.01 s, in the sleep, which it cuts short: the wait that follows is the 0.39 s left and the pass
    ends at its timer -- the sleep ASKED for was subtracted from the wait, whatever it took: 0.25 s from 0.01 s, the
-   pass ended at 0.26 s, its timer unfired (review 50 d2).
+   pass ended at 0.26 s, its timer unfired.
    (3) That signal with a handler that returns only at 0.35 s: the sleep overran by 0.20 s, the wait that follows is
-   the 0.05 s left and the pass ends at its timer -- 0.25 s from 0.35 s, it ended at 0.60 s (review 50 d2).
+   the 0.05 s left and the pass ends at its timer -- 0.25 s from 0.35 s, it ended at 0.60 s.
    The signal of (2) and (3) is armed for 10 ms: any landing in the 0.15 s sleep witnesses, and the CI's macOS runner
    delivers a timer signal 50 to 78 ms late -- armed for 50 ms it landed at 0.107 to 0.126 s there, 14 ms under the
-   bound of (2), the wait beginning before 0.14 s; at 10 ms that bound has 130 ms, less what the host is late by
-   (review 51 m2).
+   bound of (2), the wait beginning before 0.14 s; at 10 ms that bound has 130 ms, less what the host is
+   late by.
    (4) io_uring, no signal at all: the timerfd its wait arms is absolute, and armed for the loop's time plus the wait
-   it expired at 0.25 s, the sleep's length early, the pass ending there with its timer unfired (review 50 m2).
-   And io_uring's standing timerfd, no interval and no signal (review 51 m4): the backend arms it again only for an
+   it expired at 0.25 s, the sleep's length early, the pass ending there with its timer unfired.
+   And io_uring's standing timerfd, no interval and no signal: the backend arms it again only for an
    EARLIER deadline, so a pass an event ended before its timer leaves it armed for that timer's deadline. A first pass
    holds a 0.10 s timer and a readable pipe, and ends at once on the pipe; both are stopped, and the next pass, a 0.4 s
    timer, must end at 0.4 s. The standing timerfd expires at 0.10 s of the first pass, a deadline the second does not
    have: the poll's timeout, the timerfd's completion and the test for waiting again were all read against it, and the
    pass ended there, nothing told and its timer unfired (upstream libev's). Two legs: that deadline still ahead as the
    second pass begins, and already behind it -- 0.15 s spent between the two, the expiry in the ring before the wait.
-   linux aio's "interrupted" ends its re-wait on events that tell nothing (it waited the time left, round 38). The
-   loop is made with EVFLAG_NOENV, its backend asserted (review 47 d2); SIGALRM is unblocked for the leg's own window,
-   its handler installed first, and the thread's mask put back (d3); the pass is timed on the loop's own monotonic
-   clock (ev_clock_now(), review 48 d3), and the handler notes there where the first signal landed. A try witnesses
+   linux aio's "interrupted" ends its re-wait on events that tell nothing. The
+   loop is made with EVFLAG_NOENV, its backend asserted; SIGALRM is unblocked for the leg's own window,
+   its handler installed first, and the thread's mask put back; the pass is timed on the loop's own monotonic
+   clock (ev_clock_now()), and the handler notes there where the first signal landed. A try witnesses
    its leg only when that signal landed inside the wait: at or after the try's first release -- the loop's release
    callback (ev_set_loop_release_cb()) runs before a backend's system calls: right before each call that may block on
    select, poll, epoll and linux aio; once per round on kqueue, before its kevent() call and the retries of an
    interrupted one; before every io_uring_enter on io_uring, a submit that does not block included, and before its
-   poll() (review 50 d3) --, the first of a try being where its wait begins, or right before: a signal that landed
-   between the arming and the wait interrupted no wait (review 49 d6) -- and before the leg's bound, since a host may
+   poll() --, the first of a try being where its wait begins, or right before: a signal that landed
+   between the arming and the wait interrupted no wait -- and before the leg's bound, since a host may
    deliver a timer signal late: the CI's macOS runner delivered one armed for 30 ms at ~0.095 s, and one armed for
-   0.35 s past the 0.4 s timer (round 49). Legs (2) and (3) witness the other way round: their signal landed BEFORE the
+   0.35 s past the 0.4 s timer. Legs (2) and (3) witness the other way round: their signal landed BEFORE the
    first release -- in the sleep --, and, where it is to cut the sleep short, the wait began before 0.14 s. A try that
    did not witness is made again, three tries at most; none witnessing is a failure naming where the last one landed.
    Where the pass retries, that first interruption is enough: it comes at 0.26 s or later, and a whole timeout
@@ -1182,7 +1182,7 @@ static void interrupted_wait_on(unsigned int flag, const char *backend, int ends
 #ifdef __linux__
 /* Under an io collect interval and with no signal at all, a pass ends at its timer: the wait that follows the sleep
    must be armed against the clock read as it begins. The sleep is seen taken -- the first release at 0.14 s or later
-   --, or the leg proved nothing (review 50 m2: io_uring's absolute timerfd, the one backend whose wait is armed
+   --, or the leg proved nothing (io_uring's absolute timerfd, the one backend whose wait is armed
    absolute; Linux only, as io_uring is). */
 static void collect_interval_pass_on(unsigned int flag, const char *backend) {
     char            name[400];
@@ -1213,14 +1213,14 @@ static void collect_interval_pass_on(unsigned int flag, const char *backend) {
     OK(waited >= 0.14 && took >= 0.39 && took < 0.6 && iw_fired == 1, name);
     ev_loop_destroy(l);
 }
-/* A pass after one that left a deadline standing (review 51 m4: io_uring's timerfd, armed again only for an earlier
+/* A pass after one that left a deadline standing (io_uring's timerfd, armed again only for an earlier
    deadline; Linux only, as io_uring is). The first pass must have ended on the pipe with its 0.10 s timer unfired --
    that is what leaves the timerfd standing --, and the check says where that deadline was as the second pass began:
    a host that stalled between the two makes the leg "ahead" a second leg "behind", said, never a failure. The pipe's
    byte is read by its callback, so that the descriptor is quiet when its watcher is stopped: the leg is about the
    deadline alone, on any backend (left readable and open, a stopped descriptor ended the next pass at once on epoll,
    which takes a descriptor out of the kernel's set only at the event that follows its stop -- upstream libev's, and
-   qev's until review 52 m3: such a wait now waits again, which the closed-descriptor legs hold). */
+   qev 5.2's: such a wait now waits again, which the closed-descriptor legs hold). */
 static int st_pipe, st_first;
 static void st_pipe_cb(struct ev_loop *l, ev_io *w, int r) { char c; (void) l; (void) r; if (read(w->fd, &c, 1) == 1) ++st_pipe; }
 static void st_first_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; ++st_first; }
@@ -2533,10 +2533,10 @@ static void test_real_fork(void) {
     ev_timer warm; ev_timer_init(&warm, stop_cb, 0.01, 0.0); ev_timer_start(l, &warm);
     ev_run(l, 0);
     /* SIGCHLD at its default while the child runs: ignored (as a parent may leave it at exec), the child is reaped by
-       no one, waitpid() fails ECHILD and a status never read passed as 0 (qb Huly QB-1283, review 48 d8). It is
+       no one, waitpid() fails ECHILD and a status never read passed as 0 (qb Huly QB-1283). It is
        ignored here first, whatever this process was started with and whatever the cases before this one left -- the
        default loop an earlier case destroys stops its child watcher, which puts SIGCHLD back to its default in the
-       full profile --, so that the default set next is what lets the status be read (review 49 d2); the disposition
+       full profile --, so that the default set next is what lets the status be read; the disposition
        found is put back after. */
     struct sigaction chld, old_chld;
     memset(&chld, 0, sizeof chld);
@@ -2569,7 +2569,7 @@ static void test_real_fork(void) { SKIP("real fork + ev_loop_fork", "POSIX-only 
 
 int main(void) {
     /* unbuffered, as test-linux-internals and test-wallclock: a check that aborts -- the loop's ev_syserr -- keeps
-       every line printed before it, and the one that died is the one after the last (qb Huly QB-1283, review 49 m2) */
+       every line printed before it, and the one that died is the one after the last (qb Huly QB-1283) */
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("qev loop-mechanics coverage (ev %d.%d, backends=0x%x)\n",
            ev_version_major(), ev_version_minor(), ev_supported_backends());

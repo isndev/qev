@@ -52,6 +52,45 @@ static int g_fail = 0, g_run = 0, g_skip = 0;
 static void wd_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; ev_break(l, EVBREAK_ALL); }
 static void stop_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; ev_break(l, EVBREAK_ALL); }
 
+/* io_uring's ring teardown queues task work on every thread that used the ring, and it interrupts the wait that thread
+   is in when it arrives, 10 to 50 ms later, if the kernel does not restart it -- epoll_wait and io_getevents return
+   EINTR, and the pass ends there, as libev's does. By construction the MAIN thread never uses a ring: every io_uring
+   leg and case runs on a thread of its own, joined before the next check, and the loops it embeds elsewhere are never
+   io_uring's (review 47 m1). A helper's own waits are its io_uring loop's, made before the ring is torn down -- and
+   io_uring's wait is poll(2), which the kernel restarts. SIGALRM is blocked here while a helper runs, so that a signal
+   meant for it reaches it; a leg that wants one unblocks it for its own window (qb Huly QB-1283, review 46 d10, review
+   47 d1, d3). Should the thread not be made, the check runs here, said. */
+#ifdef __linux__
+struct own_thread_call { void (*fn)(void *); void *arg; };
+static void *own_thread_main(void *p) {
+    struct own_thread_call *c = (struct own_thread_call *) p;
+    c->fn(c->arg);
+    return NULL;
+}
+static void on_own_thread(void (*fn)(void *), void *arg, const char *what) {
+    struct own_thread_call c = { fn, arg };
+    pthread_t              t;
+    sigset_t               alarm, old;
+    sigemptyset(&alarm); sigaddset(&alarm, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &alarm, &old);
+    if (pthread_create(&t, NULL, own_thread_main, &c) != 0) {
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        printf("  NOTE  %s: no thread of its own could be made, run on this one\n", what);
+        fn(arg);
+        return;
+    }
+    pthread_join(t, NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+/* a case of its own, on a thread of its own */
+struct own_case { void (*test)(void); };
+static void run_own_case(void *p) { ((struct own_case *) p)->test(); }
+static void on_own_thread_case(void (*test)(void), const char *what) {
+    struct own_case c = { test };
+    on_own_thread(run_own_case, &c, what);
+}
+#endif
+
 /* ---- two loops do not share watchers ---- */
 static int iso_a, iso_b;
 static void iso_a_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; iso_a = 1; ev_break(l, EVBREAK_ALL); }
@@ -475,7 +514,10 @@ static void destroy_detaches_on(unsigned int flag, const char *backend) {
        fork watcher of its own on the outer loop, and the detach reaches it through its prepare watcher */
     ev_embed        emb;
     unsigned int    embeddable = ev_embeddable_backends() & ev_supported_backends();
-    struct ev_loop *inner      = embeddable ? ev_loop_new(embeddable) : 0;
+    struct ev_loop *inner;
+    if (flag != EVBACKEND_IOURING) /* an io_uring loop only on io_uring's own leg, on a thread of its own (review 47 m1) */
+        embeddable &= ~(unsigned int) EVBACKEND_IOURING;
+    inner = embeddable ? ev_loop_new(embeddable) : 0;
     if (inner && !(ev_backend(inner) & ev_embeddable_backends())) { ev_loop_destroy(inner); inner = 0; }
     if (inner) { ev_embed_init(&emb, 0, inner); ev_embed_start(l, &emb); ++watchers; }
 #endif
@@ -604,6 +646,10 @@ static void destroy_detaches_on(unsigned int flag, const char *backend) {
 # endif
 #endif
 }
+#ifdef __linux__
+struct dd_leg { unsigned int flag; const char *name; };
+static void dd_leg_run(void *p) { struct dd_leg *g = (struct dd_leg *) p; destroy_detaches_on(g->flag, g->name); }
+#endif
 static void test_destroy_detaches(void) {
     static const struct { unsigned int flag; const char *name; } all[] = {
         {EVBACKEND_SELECT, "select"}, {EVBACKEND_POLL, "poll"}, {EVBACKEND_EPOLL, "epoll"}, {EVBACKEND_KQUEUE, "kqueue"},
@@ -612,8 +658,16 @@ static void test_destroy_detaches(void) {
     unsigned int have = ev_supported_backends();
     destroy_detaches_on(EVFLAG_AUTO, "auto"); /* unconditional: every build has a backend */
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]) && !dd_left; ++i)
-        if (have & all[i].flag)
+        if (have & all[i].flag) {
+#ifdef __linux__
+            if (all[i].flag == EVBACKEND_IOURING) { /* a ring: on a thread of its own */
+                struct dd_leg g = { all[i].flag, all[i].name };
+                on_own_thread(dd_leg_run, &g, "iouring: a destroyed loop's watchers");
+                continue;
+            }
+#endif
             destroy_detaches_on(all[i].flag, all[i].name);
+        }
 #if defined(EV_USE_SIGNALFD) && EV_USE_SIGNALFD && EV_SIGNAL_ENABLE
     /* every run above watched its signal through a handler; this one asks for a signalfd, where the loop BLOCKS the
        signal instead, and the detach must give the mask back */
@@ -1930,11 +1984,11 @@ int main(void) {
 # endif
 #endif
 #ifdef __linux__
-    test_iouring_quiet_nowait();
-    test_iouring_blocking_timer();
+    on_own_thread_case(test_iouring_quiet_nowait, "io_uring: a quiet NOWAIT pass");
+    on_own_thread_case(test_iouring_blocking_timer, "io_uring: a blocking pass and its timer");
     test_epoll_ns_wait();
-    test_iouring_fd_zero();
-    test_iouring_thread_handoff();
+    on_own_thread_case(test_iouring_fd_zero, "io_uring: descriptor 0");
+    on_own_thread_case(test_iouring_thread_handoff, "io_uring: a loop handed between threads");
 # if EV_USE_LINUXAIO
     test_linuxaio_lifecycle();
     test_linuxaio_regrow();

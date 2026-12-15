@@ -45,6 +45,14 @@
 #define EV_USE_TIMERFD 1
 #undef EV_USE_LINUXAIO
 #define EV_USE_LINUXAIO 1
+/* linux-internals-size (QEV_TEST_SIZE_PROFILE): the same checks with ev.c built for size -- EV_FEATURES 0x7c, what ev.h
+   makes it under -Os where no configuration pins it (the autotools build, an embedder's) --, where ev.c makes linux
+   aio's system calls through its own x86-64 asm block. qev's CMake configuration pins 0x7f, so no other build compiles
+   that block (Huly QB-1283: its four- and six-argument wrappers dropped an argument, unseen). */
+#ifdef QEV_TEST_SIZE_PROFILE
+#undef EV_FEATURES
+#define EV_FEATURES 0x7c
+#endif
 /* epoll_ctl refuses one chosen descriptor with ENOSPC -- fs.epoll.max_user_watches reached -- for the reify-kill case
    below; every other call is the system's. Declared from the system's header first, then the loop's calls renamed. */
 #include <errno.h>
@@ -91,6 +99,12 @@ qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int tim
 }
 #define epoll_wait qev_test_epoll_wait
 #include "../ev.c"
+/* the size profile must compile the asm block wherever ev.c would (its own condition): a build that did not would run
+   every check through libc's syscall() and witness nothing of it */
+#if defined(QEV_TEST_SIZE_PROFILE) && EV_NEED_SYSCALL && defined(__GNUC__) && defined(__linux) && defined(ECB_AMD64) \
+    && ECB_AMD64 && !defined(ev_syscall)
+#error "linux-internals-size must compile ev.c's syscall asm block (EV_FEATURES without its code bit, x86-64 GCC / Clang)"
+#endif
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -1423,6 +1437,91 @@ static void order_b_verdict(int (*check)(double *), const char *leg, const char 
     OK(0, name);
 }
 
+/* ev.c's raw syscall wrappers -- on x86-64 with GCC or Clang an asm block -- hand the kernel every argument they are
+   given: ev_syscall4 declared three (r10, the fourth, never loaded) and the asm never named r9, the sixth, as an input.
+   No caller used either; the first would have handed the kernel what the register held (Huly QB-1283, found reading
+   them). Each is called through the kernel twice, so that a register left holding whatever it held cannot pass by
+   luck (review 46 m4): ev_syscall4 registers a pipe with epoll_ctl -- read back through libc's epoll_wait with the
+   data its event names -- and is refused EFAULT for an event at an unmapped address; ev_syscall6 waits with
+   epoll_pwait and a signal mask -- the kernel's sigset size, probed through libc's syscall() (review 46 d5): one
+   event, its data -- and is refused EINVAL for one octet more. Which half holds which register, the wrapper a function
+   of its own (round 46d): r10 is no argument register, and a throwaway syscall() before each call leaves in it the
+   address of a VALID event of other data -- unloaded, four's first half reads that data back and its second is not
+   refused EFAULT (review 48 d5); r8 and r9 hold the function's own fifth and sixth arguments when unloaded -- r9 the
+   mask's address, refused as a size by six's first half (E510); r8 the timeout, 0, a mask the kernel takes with any
+   size: six's second half is not refused (E518). The asm block is compiled only where ev.c favours size (EV_FEATURES
+   without its code bit): the build linux-internals-size makes. Returns -1 with no epoll set or no pipe; *six is -2 when
+   the kernel -- or a filter -- refuses every signal-mask size this check knows (a host property: that check skipped,
+   named, four run all the same -- review 47 d7, review 48 d6). */
+#if EV_NEED_SYSCALL
+static size_t kernel_sigset_size(int ep) {
+    uint64_t           mask[2] = {0, 0};
+    struct epoll_event got;
+    if (syscall(SYS_epoll_pwait, ep, &got, 1, 0, mask, (size_t) 8) >= 0)
+        return 8;
+    if (syscall(SYS_epoll_pwait, ep, &got, 1, 0, mask, (size_t) 16) >= 0)
+        return 16; /* _NSIG 128: MIPS */
+    return 0;
+}
+/* r10 left holding the address of a valid event of other data, r8 and r9 values no check asks for: glibc's syscall()
+   loads all six (getppid takes none) */
+static struct epoll_event poison_event = {EPOLLIN, {.u64 = 0x5a17bad0ULL}};
+static void poison_registers(void) {
+    syscall(SYS_getppid, 0x5a1UL, 0x5a2UL, 0x5a3UL, (unsigned long) &poison_event, 0xdead0005UL, 0xdead0006UL);
+}
+static int syscall_wrappers(int *four, int *six) {
+    int                ep4 = epoll_create1(EPOLL_CLOEXEC), ep6 = epoll_create1(EPOLL_CLOEXEC);
+    int                fds[2] = {-1, -1}, r = -1;
+    struct epoll_event ev, got;
+    uint64_t           mask[2] = {0, 0}; /* no signal: room for the kernel's sigset wherever it runs */
+    size_t             kss     = 0;
+    *four = *six = 0;
+    if (ep4 < 0 || ep6 < 0 || pipe(fds) != 0)
+        goto out;
+    r   = 0;
+    kss = kernel_sigset_size(ep6);
+    memset(&ev, 0, sizeof ev);
+    ev.events   = EPOLLIN;
+    ev.data.u64 = 0x5a17c0de4ULL;
+    if (write(fds[1], "x", 1) != 1) {
+        r = -1;
+        goto out;
+    }
+    poison_registers();
+    if (ev_syscall4(SYS_epoll_ctl, ep4, EPOLL_CTL_ADD, fds[0], &ev) == 0) {
+        memset(&got, 0, sizeof got);
+        if (epoll_wait(ep4, &got, 1, 0) == 1 && got.data.u64 == 0x5a17c0de4ULL) {
+            poison_registers();
+            errno = 0;
+            *four = ev_syscall4(SYS_epoll_ctl, ep4, EPOLL_CTL_ADD, fds[1], (struct epoll_event *) 8) < 0
+                    && errno == EFAULT;
+        }
+    }
+    ev.data.u64 = 0x5a17c0de6ULL;
+    if (!kss)
+        *six = -2;
+    else if (epoll_ctl(ep6, EPOLL_CTL_ADD, fds[0], &ev) == 0) {
+        memset(&got, 0, sizeof got);
+        poison_registers();
+        if (ev_syscall6(SYS_epoll_pwait, ep6, &got, 1, 0, mask, kss) == 1 && got.data.u64 == 0x5a17c0de6ULL) {
+            poison_registers();
+            errno = 0;
+            *six = ev_syscall6(SYS_epoll_pwait, ep6, &got, 1, 0, mask, kss + 1) < 0 && errno == EINVAL;
+        }
+    }
+out:
+    if (fds[0] >= 0) {
+        close(fds[0]);
+        close(fds[1]);
+    }
+    if (ep4 >= 0)
+        close(ep4);
+    if (ep6 >= 0)
+        close(ep6);
+    return r;
+}
+#endif
+
 /* a fallback leg, its loop asked once more where the kernel still offers linux aio, the second ask said (review 43 d1,
    review 44 d3 and d4) */
 static int fallback_leg(int refuse, int restart, double *took, int *handed, const char *leg) {
@@ -1585,6 +1684,34 @@ int main(void) {
     printf("qev Linux internals (white-box, ev %d.%d, timerfd forced on)\n", ev_version_major(), ev_version_minor());
 
     expected = 0;
+    /* the wrappers first: one that drops an argument is named before anything that depends on it */
+    {
+#if EV_NEED_SYSCALL
+        int four = 0, six = 0;
+        r = syscall_wrappers(&four, &six);
+        if (r < 0) {
+            expected += 1;
+            OK(0, "ev.c's raw syscall wrappers: no epoll set or no pipe");
+        } else {
+            expected += six == -2 ? 1 : 2;
+            /* the asm block is compiled where ev.c favours size (EV_FEATURES without its code bit: -Os, -Oz) on x86-64
+               GCC / Clang -- the only path that had the defects; elsewhere the wrappers are libc's syscall() */
+#ifdef ev_syscall
+#define QEV_SYSCALL_PATH "the x86-64 asm block"
+#else
+#define QEV_SYSCALL_PATH "libc's syscall()"
+#endif
+            OK(four, "ev_syscall4 hands the kernel its fourth argument: epoll_ctl registers the event it names, read back with its data, and an unmapped one is refused EFAULT, through " QEV_SYSCALL_PATH " (QB-1283)");
+            if (six == -2)
+                SKIP("ev_syscall6 hands the kernel its fifth and sixth arguments", "the kernel, or a filter, refuses every signal-mask size this check knows (8, 16) through libc's syscall()");
+            else
+                OK(six, "ev_syscall6 hands the kernel its fifth and sixth arguments: epoll_pwait takes its signal mask and that mask's size, and is refused EINVAL for one octet more, through " QEV_SYSCALL_PATH " (QB-1283)");
+        }
+#else
+        SKIP("ev.c's raw syscall wrappers", "not compiled: this build needs none (linux aio, io_uring, EV_USE_CLOCK_SYSCALL)");
+#endif
+    }
+
     on_own_thread(auto_loop_groups, &expected, "the timerfd and inotify groups");
 
     {
@@ -1823,9 +1950,20 @@ int main(void) {
     }
 
     printf("\n== linux-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
-    /* Twelve timerfd checks, nine inotify checks, three linux aio checks; a group skips whole only where
-       the host refuses its fd (timerfd_create exists since 2.6.25, inotify since 2.6.13, linux aio's poll
-       since 4.19). A run below what the groups that ran expect measured less than it claims. */
+    /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, three linux aio checks, one epoll
+       check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
+       fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 42 on a host
+       with them all, 27 without linux aio, 33 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
+       io_uring or the clock syscall needs
+       them). A group skips only where the
+       build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
+       of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks
+       that the host can give, inotify's files under /tmp, epoll compiled in, linux aio (compiled in, 4.19 or later,
+       io_setup granted a loop's fifteen events), /proc/self for order B, a pseudo-terminal for the fallback. Where what
+       a check needs is there, a witness not made fails, and so does a loop that runs without the timerfd, the inotify
+       fd or the linux aio context the host grants; a loop refused once is asked again, said by a NOTE line. A run below
+       what the groups that ran expect measured less than it claims. */
     if (!g_fail && g_run < expected) {
         printf("== FAIL: only %d checks ran; %d are expected ==\n", g_run, expected);
         return 1;

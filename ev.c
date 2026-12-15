@@ -2285,31 +2285,27 @@ ecb_binary16_to_float(uint16_t x) {
 #if defined(__GNUC__) && defined(__linux) && defined(ECB_AMD64) && ECB_AMD64 && !EV_FEATURE_CODE
 /* the costly errno access probably kills this for size optimisation */
 
-#define ev_syscall(nr, narg, arg1, arg2, arg3, arg4, arg5, arg6)                                                                              \
-    ({                                                                                                                                        \
-        long                   res;                                                                                                           \
-        register unsigned long r6 __asm__("r9");                                                                                              \
-        register unsigned long r5 __asm__("r8");                                                                                              \
-        register unsigned long r4 __asm__("r10");                                                                                             \
-        register unsigned long r3 __asm__("rdx");                                                                                             \
-        register unsigned long r2 __asm__("rsi");                                                                                             \
-        register unsigned long r1 __asm__("rdi");                                                                                             \
-        if (narg >= 6)                                                                                                                        \
-            r6 = (unsigned long) (arg6);                                                                                                      \
-        if (narg >= 5)                                                                                                                        \
-            r5 = (unsigned long) (arg5);                                                                                                      \
-        if (narg >= 4)                                                                                                                        \
-            r4 = (unsigned long) (arg4);                                                                                                      \
-        if (narg >= 3)                                                                                                                        \
-            r3 = (unsigned long) (arg3);                                                                                                      \
-        if (narg >= 2)                                                                                                                        \
-            r2 = (unsigned long) (arg2);                                                                                                      \
-        if (narg >= 1)                                                                                                                        \
-            r1 = (unsigned long) (arg1);                                                                                                      \
-        __asm__ __volatile__("syscall\n\t" : "=a"(res) : "0"(nr), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5) : "cc", "r11", "cx", "memory"); \
-        errno = -res;                                                                                                                         \
-        res;                                                                                                                                  \
-    })
+/* qev (Huly QB-1283): a function of its own, entered with every argument evaluated: no caller's code -- an argument
+ * whose evaluation calls (a sanitizer's instrumentation, a TLS address, a 128-bit division) -- can come between the
+ * register loads and the asm, where a call clobbers the caller-saved r10, r8 and r9 (GCC's manual). They are loaded
+ * from its parameters right before the asm, rdi / rsi / rdx by their own constraints. libev's macro loaded only narg
+ * of them (ev_syscall4 said 3: r10 never loaded), never named r9, and set errno on success too. */
+ecb_noinline ecb_unused static long
+ev_syscall_x86_64(long nr, unsigned long a1, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5,
+                  unsigned long a6) {
+    long                   res;
+    register unsigned long r10 __asm__("r10") = a4;
+    register unsigned long r8 __asm__("r8")   = a5;
+    register unsigned long r9 __asm__("r9")   = a6;
+    __asm__ __volatile__("syscall" : "=a"(res) : "0"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "cc", "memory");
+    if ((unsigned long) res > (unsigned long) -4096L) /* the kernel's errors: -4095 .. -1 */
+        errno = (int) -res;
+    return res;
+}
+
+#define ev_syscall(nr, narg, arg1, arg2, arg3, arg4, arg5, arg6)                                                         \
+    ev_syscall_x86_64((long) (nr), (unsigned long) (arg1), (unsigned long) (arg2), (unsigned long) (arg3),             \
+                      (unsigned long) (arg4), (unsigned long) (arg5), (unsigned long) (arg6))
 
 #endif
 
@@ -2318,7 +2314,7 @@ ecb_binary16_to_float(uint16_t x) {
 #define ev_syscall1(nr, arg1) ev_syscall(nr, 1, arg1, 0, 0, 0, 0, 0)
 #define ev_syscall2(nr, arg1, arg2) ev_syscall(nr, 2, arg1, arg2, 0, 0, 0, 0)
 #define ev_syscall3(nr, arg1, arg2, arg3) ev_syscall(nr, 3, arg1, arg2, arg3, 0, 0, 0)
-#define ev_syscall4(nr, arg1, arg2, arg3, arg4) ev_syscall(nr, 3, arg1, arg2, arg3, arg4, 0, 0)
+#define ev_syscall4(nr, arg1, arg2, arg3, arg4) ev_syscall(nr, 4, arg1, arg2, arg3, arg4, 0, 0)
 #define ev_syscall5(nr, arg1, arg2, arg3, arg4, arg5) ev_syscall(nr, 5, arg1, arg2, arg3, arg4, arg5, 0)
 #define ev_syscall6(nr, arg1, arg2, arg3, arg4, arg5, arg6) ev_syscall(nr, 6, arg1, arg2, arg3, arg4, arg5, arg6)
 #else

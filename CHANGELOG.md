@@ -348,6 +348,36 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   embedder that compiles `ev.c` itself with `EV_STANDALONE`, under no configuration header, still gets upstream's
   default there -- select over winsockets, its one backend -- and wepoll's epoll by defining `EV_USE_EPOLL` to 1, which
   the loop then prefers (compiled and run with MSVC and with clang-cl).
+- **The raw system-call wrappers hand the kernel every argument, and read no register unset (qb Huly QB-1283).** Where
+  `ev.c` favours size -- `EV_FEATURES` without its code bit, what `ev.h` makes it under `-Os` where no configuration
+  pins it: the autotools build, an embedder's -- on x86-64 with GCC or Clang, linux aio's five system calls -- the
+  block's only callers: io_uring's go through libc's `syscall()` -- are made through an `asm` block. The block loaded
+  only as many registers as a call said it took (`narg`) and named the others as inputs unset: `ev_syscall4` said three,
+  so the fourth (`r10`) was never loaded; `r9`, the sixth, was never named at all; Clang reported the unset ones
+  (`-Wuninitialized`). And it evaluated each argument between the register loads, where a register variable keeps its
+  value only while nothing runs between its load and the `asm` (GCC's manual): an evaluation that calls -- a sanitizer's
+  instrumentation, a TLS address, a 128-bit division -- clobbers the caller-saved `r10`, `r8` and `r9`. The block is now
+  a function of its own, never inlined, entered with every argument evaluated: each register is loaded from its
+  parameter right before the `asm` -- the wrappers pass 0 for one a call does not take -- and `errno` is set for the
+  kernel's errors alone, -4095 to -1 (it was overwritten on success). No four- or six-argument call existed, and no
+  build CMake makes compiled the block (its configuration pins `EV_FEATURES 0x7f`): nothing ran it.
+  `test-linux-internals` is now built twice: `linux-internals-size` compiles `ev.c` with `EV_FEATURES 0x7c` -- on x86-64
+  with GCC or Clang it refuses to build where the block would not be compiled -- and makes linux aio's system calls and
+  the wrapper checks through it. Both builds call each wrapper through the kernel twice, so that a register still
+  holding an earlier value cannot pass by luck: `ev_syscall4` registers a pipe with `epoll_ctl` -- read back with its
+  data through libc -- and is refused EFAULT for an event at an unmapped address; `ev_syscall6` waits in `epoll_pwait`
+  with a signal mask of the kernel's size and is refused EINVAL for one octet more; each says which path it took. Before
+  each call a throwaway system call leaves in `r10` the address of a valid event of other data, so that both halves of
+  the four-argument check hold it; unloaded, `r9` and `r8` hold the function's own arguments -- the mask's address,
+  refused as a size by the first half of the six-argument check, and the timeout, 0, a mask the kernel takes with any
+  size, which its second half is then not refused; a kernel or a filter that refuses every signal-mask size the check
+  knows skips the six-argument check alone. Measured, built for size with GCC and Clang at -O2 and -O0, plain and under
+  ThreadSanitizer: against libev's macro the four-argument check fails in all eight builds and the six-argument one in
+  six (at GCC's -O0 the register still held the value it was given), and the disassembly shows the registers unloaded at
+  the call sites; a macro that loaded every register but evaluated the arguments between the loads left, with GCC under
+  ThreadSanitizer, a sanitizer call between the loads and the `syscall` -- its run failed at -O0 and passed at -O2 by
+  luck --; the function passes in all eight, every `syscall` it makes preceded by the loads of `r10`, `r8` and `r9` with
+  no call after them.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

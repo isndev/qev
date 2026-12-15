@@ -240,22 +240,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   the next pass does not have: a timer stopped or pushed back since, the idle timeout every request of a connection
   moves. The poll's own timeout, the timerfd's completion and the test for waiting again were all read against that
   standing deadline: such a pass ended when it passed, nothing told and its timer unfired -- `EVRUN_ONCE` returned early
-  having invoked nothing, a plain `ev_run` went round once more (upstream libev's rule). A pass now reads all three
-  against its OWN deadline: the timerfd's expiry is told apart in the drain and never ends a pass by itself, the clock
-  does, and one that came early has the wait made again for the time left -- the timerfd armed for the pass's deadline
-  and its one-shot poll submitted again first: one `timerfd_settime` and one `io_uring_enter`, on that path alone, where
-  the pass that ended there cost the same calls and a pass of the loop more. The wait made again ends as late as a first
-  wait does, where on poll(2)'s timeout alone -- the timerfd armed again, its poll not -- it would end up to a
-  millisecond later. Unchanged: a non-blocking pass arms nothing, a pass whose deadline is earlier arms once, one whose
-  deadline is the standing one makes no system call more -- the NOWAIT pass over a quiet socket costs what it did, about
-  24 ns --; a pass its timerfd ends reads the clock once more. Built without a monotonic clock (`EV_USE_MONOTONIC 0`, or
-  a kernel that refuses one) -- the timerfd runs on the monotonic clock, the loop's time is the wall clock --, poll(2)'s
-  timeout ends the wait, rounded up to the millisecond from the pass's deadline, and a wait made again is never more
-  than the whole wait (`wait_left()`), a wall clock stepped back meanwhile included; `test-wallclock` holds both on
-  io_uring, each on a thread of its own: the wall clock stepped back by another thread 0.1 s into the wait, and stepped
-  back as the pass submits a stopped watcher's removal, the pass ending at its 0.4 s timer either way. `test-loops`
-  holds it on two legs, each on a thread of its own: a first pass with a 0.10 s timer ended by a pipe's byte, both
-  stopped, then a pass with a 0.4 s timer -- which ended at 0.10 s, and at once when 0.15 s were spent between the two.
+  having invoked nothing, a plain `ev_run` went round once more (upstream libev's rule). In a build without a monotonic
+  clock the timerfd, armed with the wall clock's time on the monotonic clock, never expired: the deadline of the loop's
+  first blocking pass stood for good, and once it was past every later blocking pass ended at once -- the loop spun. A
+  pass now reads all three against its OWN deadline: the timerfd's expiry is told apart in the drain and never ends a
+  pass by itself, the clock does, and one that came early has the wait made again for the time left -- the timerfd armed
+  for the pass's deadline and its one-shot poll submitted again first: one `timerfd_settime` and one `io_uring_enter`,
+  on that path alone, where the pass that ended there cost the same calls and a pass of the loop more. The wait made
+  again ends as late as a first wait does, where on poll(2)'s timeout alone -- the timerfd armed again, its poll not --
+  it would end up to a millisecond later. Unchanged: a non-blocking pass arms nothing, a pass whose deadline is earlier
+  arms once, one whose deadline is the standing one makes no system call more -- the NOWAIT pass over a quiet socket
+  costs what it did, about 24 ns --; a pass its timerfd ends reads the clock once more. Built without a monotonic clock
+  (`EV_USE_MONOTONIC 0`, or a kernel that refuses one) -- the timerfd runs on the monotonic clock, the loop's time is
+  the wall clock --, poll(2)'s timeout ends the wait, rounded up to the millisecond from the pass's deadline, and a wait
+  made again is never more than the whole wait (`wait_left()`), a wall clock stepped back meanwhile included;
+  `test-wallclock` holds both on io_uring, each on a thread of its own: the wall clock stepped back by another thread
+  0.1 s into the wait, and stepped back as the pass submits a stopped watcher's removal, the pass ending at its 0.4 s
+  timer either way. `test-loops` holds it on two legs, each on a thread of its own: a first pass with a 0.10 s timer
+  ended by a pipe's byte, both stopped, then a pass with a 0.4 s timer -- which ended at 0.10 s, and at once when 0.15 s
+  were spent between the two.
 - **An epoll blocking pass waits for its deadline after a watcher was stopped on a descriptor that stays ready (qb Huly
   QB-1283).** `epoll_modify()` ignores a removal -- upstream libev's, "on the assumption that the fd is gone anyways"
   --, so a watcher stopped on a descriptor that stays open and ready left it in the kernel's set: the next blocking wait

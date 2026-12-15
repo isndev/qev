@@ -195,7 +195,7 @@ if (WIN32)
     set(HAVE_EPOLL_CTL 1)
     set(HAVE_SYS_EPOLL_H 1)
     set(EV_USE_EPOLL 1)  # We use wepoll on Windows as epoll backend
-    set(EV_USE_SELECT 1) # Keep a low-performance fallback available for forced/debug loops.
+    # No select backend here: ev.c compiles ev_select.c only with <sys/select.h>, and forced the 1 once set here to 0.
     list(APPEND PLATFORM_LIBS ws2_32)
 elseif (APPLE)
     if (HAVE_KQUEUE)

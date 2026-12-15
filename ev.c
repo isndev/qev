@@ -3912,14 +3912,14 @@ evtimerfd_init(EV_P) {
  * The branch is unreachable in every qb configuration: EV_USE_IOCP has no
  * `#cmakedefine01` in config.h.cmakein and is set by nothing in
  * src/qb/ev/CMakeLists.txt, so the `#ifndef EV_USE_IOCP / #define EV_USE_IOCP 0`
- * near the top of this file always wins. Windows uses EV_USE_SELECT over winsockets, or
- * wepoll. Rather than leave a dangling #include that reports itself as a missing file,
- * say what is actually wrong -- the backend does not exist.
+ * near the top of this file always wins. Windows has wepoll's epoll -- the one backend of the CMake build -- and, for
+ * an EV_STANDALONE embedder, upstream's select over winsockets. Rather than leave a dangling #include that reports
+ * itself as a missing file, say what is actually wrong -- the backend does not exist.
  *
  * Kept, not deleted: if an IOCP backend is ever written, drop ev_iocp.c beside this file
  * and restore the #include. The surrounding EV_USE_IOCP call sites (see the other
  * `#if EV_USE_IOCP` blocks in this file) are likewise left in place. */
-#error "EV_USE_IOCP: qev ships no IOCP backend (neither does upstream libev; ev_iocp.c has never existed). Use EV_USE_SELECT (winsockets) or wepoll on Windows."
+#error "EV_USE_IOCP: qev ships no IOCP backend (nor does upstream libev: ev_iocp.c never existed). On Windows: wepoll's epoll, or select over winsockets (EV_STANDALONE)."
 #endif
 #if EV_USE_PORT
 #include "ev_port.c"

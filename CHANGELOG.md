@@ -339,6 +339,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   each build -- not that compare's cost: a copy without it on that pass measured the same. `test-linux-internals` holds
   it on a pseudo-terminal: the completion found as the pass begins, the wait that goes on seeing a second terminal made
   ready then, and a completion in the wait for a terminal no watcher wants.
+- **A Windows build's `ev_config.h` says `EV_USE_SELECT 0` (qb Huly QB-1283).** The CMake script set it to 1 there, "a
+  low-performance fallback for forced/debug loops", and `ev.c` put it back to 0: under a configuration header it
+  compiles `ev_select.c` only with `select()` declared by `<sys/select.h>`, a header Windows does not have. No Windows
+  build CMake made ever had a select backend -- `ev_supported_backends()` there is wepoll's epoll alone --, while the
+  generated header said it had, and the README's table listed select as its last resort. Both say what is built, and so
+  do `docs/ev.pod` and the comment beside `ev.c`'s `EV_USE_IOCP` error, which sent a Windows build to select. An
+  embedder that compiles `ev.c` itself with `EV_STANDALONE`, under no configuration header, still gets upstream's
+  default there -- select over winsockets, its one backend -- and wepoll's epoll by defining `EV_USE_EPOLL` to 1, which
+  the loop then prefers (compiled and run with MSVC and with clang-cl).
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

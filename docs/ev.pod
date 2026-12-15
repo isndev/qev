@@ -51,11 +51,15 @@ other BSDs default to C<poll>.
 
 Windows gains a hardened C<epoll> backend implemented with wepoll (IOCP): a
 correct file-descriptor-to-C<SOCKET> mapping, C<EPOLLRDHUP> TCP half-close, and a
-one-loop-per-thread model. C<select> is no longer the only Windows option.
+one-loop-per-thread model. It is the one backend of a Windows build made with
+CMake, which compiles no C<select> there; an embedder that compiles F<ev.c>
+itself with C<EV_STANDALONE> still gets upstream's default, C<select> over
+winsockets, and wepoll's C<epoll> by defining C<EV_USE_EPOLL> to 1.
 
 =item *
 
-C<select> is demoted to a strict last-resort fallback on every platform.
+C<select> is demoted to a strict last-resort fallback on every platform that
+builds it.
 
 =item *
 

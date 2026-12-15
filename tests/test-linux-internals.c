@@ -51,6 +51,7 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 static int ctl_refuse_fd = -1, ctl_watched_fd = -1, ctl_calls;
+static int ctl_last_op = -1, ctl_last_rc; /* the last call on ctl_watched_fd, a removal included (review 53 d8) */
 static int
 qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
     int rc;
@@ -61,6 +62,10 @@ qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
         return -1;
     }
     rc = epoll_ctl(epfd, op, fd, ev);
+    if (fd == ctl_watched_fd) {
+        ctl_last_op = op;
+        ctl_last_rc = rc;
+    }
     return rc;
 }
 #define epoll_ctl qev_test_epoll_ctl
@@ -811,6 +816,73 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
 
 #endif
 
+/* epoll, a watcher started while the wait runs -- as another thread starts one under EV_RELEASE_CB; here from the
+   loop's release callback (review 53 d8). The pipe it watches holds a byte, and a watcher stopped on it before left it
+   in the kernel's set, its removal deferred: its stale event comes with the descriptor's old mask, empty -- the start
+   is the next reify's to make --, and the backend answers it with the removal, the kernel's mask left empty, and waits
+   on, to its 0.1 s timer (upstream's pass ended at that event, by accident). The next pass's reify then ADDs the
+   descriptor, and the started watcher is told. Returns -1 with no epoll loop or no pipe; *took is the pass, *emask the
+   descriptor's kernel mask after it, *removed whether its last epoll_ctl was a removal that succeeded, *added whether
+   the next pass's was an ADD that did, *told what the two watchers were told. */
+static int    rs_told;
+static ev_io *rs_start; /* started by the release callback, once */
+static void   rs_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; (void) r; ++rs_told; }
+static void   rs_on_release(struct ev_loop *l) {
+    if (rs_start) {
+        ev_io_start(l, rs_start);
+        rs_start = 0;
+    }
+}
+static int started_while_waiting(double *took, int *emask, int *removed, int *added, int *told) {
+    struct ev_loop *l = loop_on(EVBACKEND_EPOLL);
+    int             fds[2];
+    ev_io           old, started;
+    ev_timer        t;
+    ev_tstamp       began;
+    if (!l)
+        return -1;
+    if (pipe(fds) != 0) {
+        ev_loop_destroy(l);
+        return -1;
+    }
+    if (write(fds[1], "x", 1) != 1) {
+        ev_loop_destroy(l);
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    rs_told = 0;
+    ev_io_init(&old, rs_io_cb, fds[0], EV_READ); ev_io_start(l, &old);
+    ev_run(l, EVRUN_NOWAIT); /* told: the byte stays, the pipe readable */
+    ev_io_stop(l, &old);     /* its removal deferred: the descriptor stays in the kernel's set */
+    ev_io_init(&started, rs_io_cb, fds[0], EV_READ);
+    rs_start       = &started;
+    ctl_watched_fd = fds[0];
+    ctl_last_op    = -1;
+    ev_set_loop_release_cb(l, rs_on_release, 0);
+    began = ev_time();
+    ev_now_update(l);
+    ev_timer_init(&t, rk_timer_cb, 0.1, 0.); ev_timer_start(l, &t);
+    ev_run(l, EVRUN_ONCE);
+    *took = ev_time() - began;
+    ev_set_loop_release_cb(l, 0, 0);
+    *emask      = l->anfds[fds[0]].emask;
+    *removed    = ctl_last_op == EPOLL_CTL_DEL && ctl_last_rc == 0;
+    ctl_last_op = -1;
+    ev_run(l, EVRUN_NOWAIT); /* the reify of the start */
+    *added         = ctl_last_op == EPOLL_CTL_ADD && ctl_last_rc == 0;
+    *told          = rs_told;
+    ctl_watched_fd = -1;
+    rs_start       = 0;
+    if (ev_is_active(&started))
+        ev_io_stop(l, &started);
+    ev_timer_stop(l, &t);
+    ev_loop_destroy(l);
+    close(fds[0]);
+    close(fds[1]);
+    return 1;
+}
+
 /* The host probes ask the kernel directly, never through the loop's own calls -- a defect there would make probe and
    loop agree, and read as the host's (review 42 d3, d6). */
 
@@ -1318,6 +1390,24 @@ int main(void) {
                 expected += 1;
                 snprintf(name, sizeof name, "linux aio: killed there and started again by its callback, it is asked for again -- epoll asked twice -- and told again at the next pass (%.3f s, QB-1283)", took);
                 OK(r == 1 && ctl_calls == 2 && lf_told == 2 && (lf_events & EV_ERROR) && took < 0.25, name);
+            }
+        }
+    }
+
+    {
+        double took = 0.;
+        char   name[480];
+        int    emask = -1, removed = 0, added = 0, told = 0;
+        r = started_while_waiting(&took, &emask, &removed, &added, &told);
+        if (r < 0 && !(ev_supported_backends() & EVBACKEND_EPOLL))
+            SKIP("epoll: a watcher started while the wait runs", "epoll is not compiled in");
+        else {
+            expected += 1;
+            if (r < 0)
+                OK(0, "epoll: a watcher started while the wait runs: no epoll loop or no pipe, where epoll is compiled in");
+            else {
+                snprintf(name, sizeof name, "epoll: a watcher started while the wait runs (from the release callback) -- its descriptor's stale event answered with the removal, the kernel's mask left empty (%d), the wait going on to its 0.1 s timer (%.3f s) -- is ADDed by the next pass's reify and told there (removed %d, added %d, told %d, QB-1283)", emask, took, removed, added, told);
+                OK(took >= 0.05 && emask == 0 && removed && added && told == 2, name);
             }
         }
     }

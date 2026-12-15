@@ -26,6 +26,7 @@
 #ifndef _WIN32
 # include <errno.h>
 # include <fcntl.h>
+# include <netinet/in.h>
 # include <pthread.h>
 # include <sys/socket.h>
 # include <sys/time.h>
@@ -795,6 +796,59 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
         close(fds[1]);
     }
 
+    /* a watcher stopped on a descriptor that stays open and READY: the next blocking pass waits for its timer (qb Huly
+       QB-1283, review 52 m3). epoll_modify() ignores a removal, so the descriptor stayed in the kernel's set and the
+       next wait returned at once with its event, which the backend answered with the removal and fed to nobody: the
+       pass ended there, its timer unfired -- once per such stop (upstream libev's). And the same on the list of the
+       descriptors epoll refuses (EPERM): a regular file, always ready, made every pass non-blocking while it was on
+       it, and the pass after its watcher's stop took it off and ended. A pipe holding a byte, told once and left
+       unread; a file holding one octet, at its start (kqueue reports the octets past the offset); a datagram socket
+       holding one datagram it sent itself -- the shape of test-wepoll's case on Windows, where epoll is wepoll (review
+       53 m5) */
+    {
+        int                fds[2] = { -1, -1 };
+        FILE              *file   = tmpfile();
+        int const          stored = file ? fileno(file) : -1;
+        int const          dgram  = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in at;
+        socklen_t          at_len = sizeof at;
+        int                i;
+        const char        *what[3] = { "a pipe left readable", "a regular file", "a datagram socket left readable" };
+        memset(&at, 0, sizeof at);
+        at.sin_family      = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (!file || pipe(fds) != 0 || write(fds[1], "x", 1) != 1 || write(stored, "x", 1) != 1 || lseek(stored, 0, SEEK_SET) != 0
+            || dgram < 0 || bind(dgram, (struct sockaddr *) &at, sizeof at) != 0 || getsockname(dgram, (struct sockaddr *) &at, &at_len) != 0
+            || sendto(dgram, "x", 1, 0, (struct sockaddr *) &at, sizeof at) != 1) {
+            snprintf(name, sizeof name, "%s: a watcher stopped on a ready descriptor", backend); SKIP(name, "tmpfile(), pipe(), write(), lseek() or a datagram socket");
+            if (fds[0] >= 0) { close(fds[0]); close(fds[1]); }
+            if (file) fclose(file);
+            if (dgram >= 0) close(dgram);
+            ev_loop_destroy(l);
+            return 0;
+        }
+        for (i = 0; i < 3; ++i) {
+            cd_readable = cd_fired = cd_events = 0;
+            ev_io_init(&on_closed, cd_read_cb, i == 0 ? fds[0] : i == 1 ? stored : dgram, EV_READ); ev_io_start(l, &on_closed);
+            ev_run(l, EVRUN_NOWAIT); /* the backend learns it, and tells it: the descriptor stays ready */
+            ev_io_stop(l, &on_closed);
+            began = ev_time();
+            ev_now_update(l);
+            ev_timer_init(&timer, cd_timer_cb, 0.1, 0.); ev_timer_start(l, &timer);
+            ev_run(l, EVRUN_ONCE);
+            took = ev_time() - began;
+            snprintf(name, sizeof name, "%s: a blocking pass after a watcher was stopped on %s waits for its timer (%.3f s, told %d before the stop)", backend, what[i], (double) took, cd_readable);
+            OK(cd_readable == 1 && took >= 0.05, name);
+            while (cd_fired == 0 && ev_time() - began < 2.)
+                ev_run(l, EVRUN_ONCE);
+            ev_timer_stop(l, &timer);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        fclose(file);
+        close(dgram);
+    }
+
 # ifdef NDEBUG
     /* a pass whose changes killed a descriptor -- a watcher started on a number that is not open, the loop's contract
        broken (a build with assertions stops at it): refused, its watcher stopped and told EV_ERROR -- does not then
@@ -837,6 +891,65 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
 #ifdef __linux__
 struct cd_leg { unsigned int flag; const char *name; int ran; };
 static void cd_leg_run(void *p) { struct cd_leg *g = (struct cd_leg *) p; g->ran = closed_descriptor_pass_on(g->flag, g->name); }
+
+/* ---- epoll: a removal the kernel refuses ends the pass, its wait not made again (qb Huly QB-1283, review 53 m2) ----
+   A watcher stopped on a pipe's read end the kernel's set holds, then the descriptor closed while a dup keeps its file
+   open -- and, in the second leg, another file put at its number: the set still holds the old file's entry, ready once
+   a byte is in the pipe, and its removal is refused (EBADF: the number is closed; ENOENT: the number names a file the
+   set never held). The backend answers the event with that removal, and a refused one asks for the kernel's state to
+   be made again (postfork): the pass ends there, and the next one rebuilds the set. Were the wait made again -- the
+   event fed nothing --, it would return that same event at once, level-triggered and still in the set: a spin to the
+   deadline. Counted, not timed: on epoll the loop's release callback runs once per wait -- one as written, thousands
+   made again. */
+static int  rr_waits;
+static void rr_on_release(struct ev_loop *l) { (void) l; ++rr_waits; }
+static void refused_removal_on_epoll(int reopened) {
+    char            name[320];
+    ev_io           w;
+    ev_timer        timer;
+    int             fds[2], keep = -1, other = -1;
+    ev_tstamp       began, took;
+    const char     *what = reopened ? "a file put at its number" : "a dup keeping its file open";
+    struct ev_loop *l    = ev_loop_new(EVBACKEND_EPOLL | EVFLAG_NOENV);
+    snprintf(name, sizeof name, "epoll: a removal the kernel refuses after %s", what);
+    if (!l || ev_backend(l) != EVBACKEND_EPOLL) { SKIP(name, "epoll unavailable at runtime"); if (l) ev_loop_destroy(l); return; }
+    if (pipe(fds) != 0) { SKIP(name, "pipe()"); ev_loop_destroy(l); return; }
+    cd_readable = cd_fired = cd_events = 0;
+    ev_io_init(&w, cd_read_cb, fds[0], EV_READ); ev_io_start(l, &w);
+    ev_run(l, EVRUN_NOWAIT); /* the kernel's set holds it, nothing to read yet */
+    ev_io_stop(l, &w);       /* the removal is left to the next pass, which ignores it */
+    keep = dup(fds[0]);
+    if (reopened)
+        other = open("/dev/null", O_RDONLY);
+    if (keep < 0 || (reopened && other < 0)) {
+        SKIP(name, "dup() or open()");
+        if (keep >= 0) close(keep);
+        if (other >= 0) close(other);
+        close(fds[0]); close(fds[1]); ev_loop_destroy(l); return;
+    }
+    close(fds[0]);
+    if ((reopened && dup2(other, fds[0]) != fds[0]) || write(fds[1], "x", 1) != 1) {
+        SKIP(name, "dup2() or write()");
+        if (reopened) close(fds[0]);
+        close(keep); close(fds[1]); if (other >= 0) close(other); ev_loop_destroy(l); return;
+    }
+    rr_waits = 0;
+    ev_set_loop_release_cb(l, rr_on_release, 0);
+    began = ev_time();
+    ev_now_update(l);
+    ev_timer_init(&timer, cd_timer_cb, 0.1, 0.); ev_timer_start(l, &timer);
+    ev_run(l, EVRUN_ONCE);
+    took = ev_time() - began;
+    ev_set_loop_release_cb(l, 0, 0);
+    snprintf(name, sizeof name, "epoll: a removal the kernel refuses after %s ends the pass, its set to be made again: one wait, never the wait made again on the same event (%d waits, %.3f s)", what, rr_waits, (double) took);
+    OK(rr_waits == 1 && cd_readable == 0, name);
+    ev_timer_stop(l, &timer);
+    ev_run(l, EVRUN_NOWAIT); /* the next pass makes the set again */
+    ev_loop_destroy(l);
+    if (reopened) { close(fds[0]); close(other); }
+    close(keep);
+    close(fds[1]);
+}
 #endif
 static void test_closed_descriptor_pass(void) {
     static const struct { unsigned int flag; const char *name; } all[] = {
@@ -857,6 +970,12 @@ static void test_closed_descriptor_pass(void) {
             if (all[i].flag == EVBACKEND_KQUEUE)
                 OK(ran, "kqueue is built in: its closed-descriptor legs ran");
         }
+#ifdef __linux__
+    if (have & EVBACKEND_EPOLL) {
+        refused_removal_on_epoll(0);
+        refused_removal_on_epoll(1);
+    }
+#endif
 }
 
 /* ---- a signal while a pass waits (qb Huly QB-1283, review 46 m3, review 47 m3, review 48 m3 / d2 / d3, review 49

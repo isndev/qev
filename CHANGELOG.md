@@ -246,6 +246,38 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   five times --; a pass its timerfd ends reads the clock once more. `test-loops` holds it on two legs, each on a thread
   of its own: a first pass with a 0.10 s timer ended by a pipe's byte, both stopped, then a pass with a 0.4 s timer --
   which ended at 0.10 s, and at once when 0.15 s were spent between the two.
+- **An epoll blocking pass waits for its deadline after a watcher was stopped on a descriptor that stays ready (qb Huly
+  QB-1283).** `epoll_modify()` ignores a removal -- upstream libev's, "on the assumption that the fd is gone anyways"
+  --, so a watcher stopped on a descriptor that stays open and ready left it in the kernel's set: the next blocking
+  wait returned at once with that descriptor's event, which `epoll_poll` answered with the removal and fed to nobody,
+  and the pass ended there, nothing to invoke and its timer unfired -- once per such stop; with `EVRUN_ONCE`, a pass
+  that returns early having invoked nothing. A program that stops reading a readable socket -- qb does, by design, for
+  a suspended reader and a size guard -- had its next park not park. The same for a descriptor epoll refuses (EPERM, a
+  regular file): its place on the backend's list made the next pass non-blocking, and that pass took it off and ended.
+  A blocking wait whose events fed nothing now waits again for the time left to its deadline -- `wait_deadline()` and
+  `wait_left()`, as select, kqueue and linux aio make a wait again: never more than the whole wait --; a non-blocking
+  pass, an interrupted wait, and a wait after which the loop's kernel state must be made again (a stale generation, a
+  removal the kernel refused) end the pass as before, and the clock is read only on that path (and, as before it,
+  under an io collect interval). A non-blocking pass is upstream's: the NOWAIT pass over a quiet socket measures 98.0
+  and 98.5 ns before, 98.6 and 98.0 after with g++-14 (two copies of each build, twelve rounds in a shuffled order, the
+  median of each; written as one function with the wait made again it measured 3 % more, 98 against 101 ns, and the
+  wait is now inlined into the pass's two paths -- forced for g++, clang, MSVC and clang-cl alike: libecb's
+  `ECB_GCC_VERSION` reads 0 under clang, so the attribute was a hint there, and clang 19 had kept the wait a function
+  of its own, called from the pass: 100.9 and 100.7 ns before, 100.0 and 99.8 after, measured the same way).
+  `test-loops` holds it on every backend the build has: a pipe's byte told once and left unread, a regular file of one
+  octet, and a datagram socket holding one datagram, each watcher stopped, then a 100 ms timer and one `EVRUN_ONCE` --
+  epoll returned at once, poll, select, io_uring and kqueue waited. Over wepoll on Windows, where this backend is qev's
+  default, it never arose: `ev_io_stop()` takes the last watcher's socket out of wepoll's set at once (Huly QB-317),
+  and `test-wepoll` pins one wait per pass after such a stop -- a byte told and left unread, one that arrives after the
+  stop, a quiet socket --, where a socket kept in wepoll's set has the backend wait again (MSVC and clang-cl: two
+  waits with that removal deleted, one with it); and that each such pass waits for its deadline, its timer fired,
+  which holds there since wepoll's own wait ends at its deadline (the wepoll entry below). A removal the kernel
+  refuses -- a descriptor closed while a dup keeps its file, another file at its number -- asks for the kernel's state
+  to be made again and ends the pass, as before: `test-loops` counts the waits of that pass, one, where a wait made
+  again would return the same event at once. A watcher another thread starts while the wait runs (under
+  `EV_RELEASE_CB`): its descriptor's stale event is answered with the removal, and the wait goes on until what libev's
+  threading contract asks of that thread wakes it (`ev_async_send()`); the reify that follows the pass adds the
+  descriptor (`test-linux-internals`) -- upstream's pass ended at that stale event, by accident.
 - **io_uring built without a monotonic clock: poll(2)'s timeout ends the wait, and a wait made again is never more
   than the whole wait (qb Huly QB-1283).** The deadline timerfd runs on `CLOCK_MONOTONIC` and was armed absolute with
   the loop's time, which in a build without a monotonic clock (`EV_USE_MONOTONIC 0`, or a kernel that refuses one) is

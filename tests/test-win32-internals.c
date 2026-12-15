@@ -28,6 +28,12 @@
  *      millisecond must wait 1, never 0 -- a wait that no longer blocks, and the loop spins to its
  *      deadline. ev.c includes ev_epoll.c, which includes wepoll.c on Windows, so the conversions
  *      are here, asserted at the frequencies a counter is met at.
+ *   4. A wait wepoll's port_wait() makes again (Huly QB-1283). GetQueuedCompletionStatusEx() can
+ *      return before its time-out with nothing dequeued; port_wait() then waits again, on the
+ *      performance counter, to its deadline. The call is interposed in this unit and made to return
+ *      at once, timed out with nothing, the first time: the pass must still last its 100 ms timer
+ *      and fire it. A port_wait() that took the call's own time-out for its deadline ends the pass
+ *      at once there, its timer unfired, whatever the host does.
  *
  * Registered by CMake only on WIN32.
  */
@@ -72,15 +78,32 @@ static BOOL WINAPI test_QueryPerformanceFrequency(LARGE_INTEGER *f) {
     return QueryPerformanceFrequency(f);
 }
 
+/* while above 0, each timed call returns at once, as one that came back before its time-out: FALSE, WAIT_TIMEOUT, nothing
+   dequeued; every call is counted */
+static volatile LONG gqcs_early, gqcs_calls;
+static BOOL WINAPI test_GetQueuedCompletionStatusEx(HANDLE port, LPOVERLAPPED_ENTRY entries, ULONG count, PULONG removed,
+                                                    DWORD ms, BOOL alertable) {
+    InterlockedIncrement(&gqcs_calls);
+    if (ms != 0 && gqcs_early > 0) {
+        InterlockedDecrement(&gqcs_early);
+        *removed = 0;
+        SetLastError(WAIT_TIMEOUT);
+        return FALSE;
+    }
+    return GetQueuedCompletionStatusEx(port, entries, count, removed, ms, alertable);
+}
+
 #define realloc test_realloc
 #define calloc test_calloc
 #define GetProcAddress test_GetProcAddress
 #define QueryPerformanceFrequency test_QueryPerformanceFrequency
+#define GetQueuedCompletionStatusEx test_GetQueuedCompletionStatusEx
 #include "../ev.c"
 #undef realloc
 #undef calloc
 #undef GetProcAddress
 #undef QueryPerformanceFrequency
+#undef GetQueuedCompletionStatusEx
 
 static int g_fail = 0, g_run = 0, g_skip = 0;
 #define OK(cond, name)   do { ++g_run; if (cond) printf("  PASS  %s\n", (name)); else { printf("  FAIL  %s\n", (name)); ++g_fail; } } while (0)
@@ -259,6 +282,47 @@ static void test_qpc_conversions(void) {
     port__qpc_frequency = saved;
 }
 
+/* ---- 4. a wait port_wait() makes again (QB-1283) ---- */
+
+static int    ew_fired;
+static void   ew_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; ++ew_fired; }
+static double ew_seconds(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double) c.QuadPart / (double) f.QuadPart;
+}
+static void test_port_wait_again(void) {
+    char            name[240];
+    ev_timer        t;
+    double          began, took;
+    LONG            calls, left;
+    struct ev_loop *l = ev_loop_new(EVBACKEND_EPOLL);
+    if (!l || ev_backend(l) != EVBACKEND_EPOLL) {
+        OK(0, "wepoll: a loop on its epoll for the early-return case");
+        if (l) ev_loop_destroy(l);
+        return;
+    }
+    ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+    ew_fired = 0;
+    ev_timer_init(&t, ew_timer_cb, 0.1, 0.);
+    ev_now_update(l);
+    ev_timer_start(l, &t);
+    gqcs_calls = 0;
+    gqcs_early = 1;
+    began      = ew_seconds();
+    ev_run(l, EVRUN_ONCE);
+    took       = ew_seconds() - began;
+    left       = gqcs_early;
+    calls      = gqcs_calls;
+    gqcs_early = 0;
+    ev_timer_stop(l, &t);
+    ev_loop_destroy(l);
+    snprintf(name, sizeof name, "wepoll: a wait that returns at once, timed out with nothing, is made again to its deadline: the pass lasts its 100 ms timer and fires it (%.1f ms, %ld calls)",
+             took * 1e3, (long) calls);
+    OK(left == 0 && calls >= 2 && took >= 0.095 && ew_fired == 1, name);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0); /* a red run on an unsound registry may die: keep every line printed so far */
     printf("qev Windows internals (white-box, ev %d.%d)\n", ev_version_major(), ev_version_minor());
@@ -268,14 +332,15 @@ int main(void) {
     test_registry_later_growth();
     test_registry_acquire_fails();
     test_qpc_conversions();
+    test_port_wait_again();
 
     printf("\n== win32-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
 
-    /* Nineteen checks are unconditional (clock 3, first growth 2, later growth 2, acquire 3,
-       conversions 9): a SKIP above follows a FAIL, or a thread that could not be created. A
-       passing run below nineteen measured less than it claims. */
-    if (!g_fail && g_run < 19) {
-        printf("== FAIL: only %d checks ran; 19 are unconditional ==\n", g_run);
+    /* Twenty checks are unconditional (clock 3, first growth 2, later growth 2, acquire 3,
+       conversions 9, the wait made again 1): a SKIP above follows a FAIL, or a thread that could
+       not be created. A passing run below twenty measured less than it claims. */
+    if (!g_fail && g_run < 20) {
+        printf("== FAIL: only %d checks ran; 20 are unconditional ==\n", g_run);
         return 1;
     }
     return g_fail ? 1 : 0;

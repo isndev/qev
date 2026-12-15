@@ -89,11 +89,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   neither scan nor wait then --, so the pass reported nothing, not even what was ready on every other descriptor: an
   `EVRUN_NOWAIT` pass returned empty, a blocking one at once, its timer unfired. `kqueue_poll` makes the call again,
   with the changes those errors resubmit and the same timeout, while it returns errors alone (three times at most); a
-  round that killed a descriptor -- a change the kernel refused -- scans the rounds after it without waiting.
+  call that killed a descriptor -- a change the kernel refused -- is followed by calls that do not wait.
   `test-loops` runs its legs on every backend the build has (a descriptor closed beside a writable one; a closed
   descriptor's number taken again for writing; a blocking pass waiting for its timer; a ready descriptor ending a
-  blocking pass at once; in a build without assertions, a killed descriptor told without waiting): under kqueue the
-  first three pin it and the kill leg holds the retry (a retry that waited after a kill went red there); the kqueue legs
+  blocking pass at once; in a build without assertions, a killed descriptor told without waiting); the kqueue legs
   are required wherever kqueue is built in.
 - **An io_uring blocking pass waits for its deadline after a watcher was stopped (qb Huly QB-1283).** Stopping a watcher
   submits an `IORING_OP_POLL_REMOVE`, whose own completion -- and the one of the poll it cancels -- is posted as soon as
@@ -122,11 +121,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   left the request is the removal the stop asked for already. A callback that starts its watcher again at every
   `EV_ERROR` on a descriptor that stays refused is therefore called at every pass, as under poll and select: the
   watcher's stop is the answer `EV_ERROR` gives. `test-loops`' kill leg, in a build without assertions, starts the
-  killed watcher again and requires it told again at the next pass on every backend the build has (red without the fix
-  on epoll, kqueue, io_uring and linux aio -- event ports by reading, no lane runs them --; poll and select are its
-  controls); `test-linux-internals` holds it in every build, with assertions and without, on epoll (`epoll_ctl` refusing
-  a pipe with ENOSPC: told again; the refusal ended: a byte reaches it) and on linux aio's EINVAL fallback (a
-  pseudo-terminal its epoll refuses, started again: epoll asked again, the kill told again).
+  killed watcher again and requires it told again at the next pass on every backend the build has;
+  `test-linux-internals` holds it in every build, with assertions and without, on epoll (`epoll_ctl` refusing a pipe
+  with ENOSPC: told again; the refusal ended: a byte reaches it) and on linux aio's EINVAL fallback (a pseudo-terminal
+  its epoll refuses, started again: epoll asked again, the kill told again).
 - **A linux aio blocking pass waits for its deadline after a watcher was stopped, and tells a descriptor its submission
   killed without waiting (qb Huly QB-1283).** Stopping or changing a watcher cancels its poll, and the cancelled poll's
   event, of an older generation, ended the next blocking wait at once with nothing to tell; and the pass's changes are
@@ -172,11 +170,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   skipped, named, on a host without it; a probe that fails where CMake found the header is the probe's own failure, and
   both cells fail naming it); and the opt-in cell lists every check that failed, up to eight -- it and the no-aio cell
   also say the exit status of each suite they ran, since one that aborts prints no `FAIL` line, and the loop's error
-  line. Shown on scratch copies: a configure error planted, each cmake cell names it; a function the library no longer
-  exports, each program that links it names the symbol; a compiler that takes no source from its standard input, both
-  cells name the probe; a loop made to abort inside `test-loops`, the full-suites and opt-in cells name the suite, its
-  abort and the loop's error line; `test-linux-internals` made to abort as it starts, the full-suites and no-aio cells
-  name its abort. A probe that is the one wrong is said as that, never under "not registered:" -- every suite may be
+  line. A probe that is the one wrong is said as that, never under "not registered:" -- every suite may be
   registered then --; a `test-event-compat` that does not link is named by the symbol the linker names (it was an exit
   status and nothing more); and the full-suites and opt-in cells count the suites' `NOTE` lines -- a signal leg's try
   that witnessed nothing and was made again -- and the first is quoted: a RESULT line is all a CI job log shows of a
@@ -204,19 +198,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   deadline, the pass then ending at once with its timer, and one signal in the wait that follows a 0.15 s collect
   interval's sleep -- armed from the loop's release callback as that wait begins: it lands inside the wait while the
   sleep left 50 ms of it, and a try whose sleep left less is made again --, the pass ending at its timer; epoll, poll,
-  event ports, io_uring and linux aio end the pass at the interruption, as
-  libev's do. `test-wallclock` (new, every host but Windows; a build without select skips its legs, named, and one that
-  has a backend to check and ran no leg of it says so by a `FAIL` line) compiles `ev.c` without a monotonic clock and
-  steps the wall clock five seconds back while the pass waits under a signal every 30 ms: the pass ends one whole wait
-  past the retry that saw the step; then it puts the wall clock before the epoch, and the pass ends at its timer.
-  `test-linux-internals` makes linux aio's wake that tells nothing again under an io collect interval: the pass waits on
-  to its timer. Each leg is judged on a try whose signal landed inside the wait -- at or after the first run of the
-  loop's release callback, and before the leg's bound --, three tries at most: a host may deliver a timer signal late,
-  as a macOS CI runner did. The legs whose signal is for an io collect interval's SLEEP (the entry below) are judged the
-  other way round: on a try whose signal landed before that first run -- in the sleep --, and, where it is to cut the
-  sleep short, whose wait began before 0.14 s; their signal is armed for 10 ms, that runner having delivered one armed
-  for 50 ms at 0.107 to 0.126 s. `test-loops` writes its lines unbuffered: a check that aborts keeps every line
-  printed before it.
+  event ports, io_uring and linux aio end the pass at the interruption, as libev's do. `test-wallclock` (new, every host
+  but Windows; a build without select skips its legs, named, and one that has a backend to check and ran no leg of it
+  says so by a `FAIL` line) compiles `ev.c` without a monotonic clock and steps the wall clock five seconds back while
+  the pass waits under a signal every 30 ms: the pass ends one whole wait past the retry that saw the step; then it puts
+  the wall clock before the epoch, and the pass ends at its timer. `test-linux-internals` makes linux aio's wake that
+  tells nothing again under an io collect interval: the pass waits on to its timer. Each leg is judged on a try whose
+  signal landed inside the wait, or inside the sleep for the legs of an io collect interval's sleep (the entry below),
+  three tries at most. `test-loops` writes its lines unbuffered: a check that aborts keeps every line printed before it.
 - **Under an io collect interval, a pass ends at its timer (qb Huly QB-1283).** `ev_set_io_collect_interval()` makes
   `ev_run` sleep before it waits, and the wait that followed was the planned one less the sleep ASKED for, whatever the
   sleep took. A signal that cut the sleep short ended the pass that much early, its timer unfired: an `EVRUN_ONCE`
@@ -259,95 +248,80 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   against its OWN deadline: the timerfd's expiry is told apart in the drain and never ends a pass by itself, the clock
   does, and one that came early has the wait made again for the time left -- the timerfd armed for the pass's deadline
   and its one-shot poll submitted again first: one `timerfd_settime` and one `io_uring_enter`, on that path alone, where
-  the pass that ended there cost the same calls and a pass of the loop more. Measured over 300 such passes, three times,
-  on Linux 6.6: the wait made again ends 0.28 ms late at the median and 0.31 to 0.41 ms at the ninth decile, as a first
-  wait does there (0.23 to 0.29 ms and 0.31 to 0.40 ms); on poll(2)'s timeout alone -- the timerfd armed again, its poll
-  not -- it ends 0.74 to 0.79 ms late at the median and 1.2 ms at the ninth decile. Unchanged: a non-blocking pass arms
-  nothing, a pass whose deadline is earlier arms once, one whose deadline is the standing one makes no system call more
-  -- the NOWAIT pass over a quiet socket measures 23.2 to 23.8 ns before and 23.6 to 24.0 ns after, two million passes
-  five times --; a pass its timerfd ends reads the clock once more. `test-loops` holds it on two legs, each on a thread
-  of its own: a first pass with a 0.10 s timer ended by a pipe's byte, both stopped, then a pass with a 0.4 s timer --
+  the pass that ended there cost the same calls and a pass of the loop more. The wait made again ends as late as a first
+  wait does, where on poll(2)'s timeout alone -- the timerfd armed again, its poll not -- it would end up to a
+  millisecond later. Unchanged: a non-blocking pass arms nothing, a pass whose deadline is earlier arms once, one whose
+  deadline is the standing one makes no system call more -- the NOWAIT pass over a quiet socket costs what it did, about
+  24 ns --; a pass its timerfd ends reads the clock once more. `test-loops` holds it on two legs, each on a thread of
+  its own: a first pass with a 0.10 s timer ended by a pipe's byte, both stopped, then a pass with a 0.4 s timer --
   which ended at 0.10 s, and at once when 0.15 s were spent between the two.
 - **An epoll blocking pass waits for its deadline after a watcher was stopped on a descriptor that stays ready (qb Huly
   QB-1283).** `epoll_modify()` ignores a removal -- upstream libev's, "on the assumption that the fd is gone anyways"
-  --, so a watcher stopped on a descriptor that stays open and ready left it in the kernel's set: the next blocking
-  wait returned at once with that descriptor's event, which `epoll_poll` answered with the removal and fed to nobody,
-  and the pass ended there, nothing to invoke and its timer unfired -- once per such stop; with `EVRUN_ONCE`, a pass
-  that returns early having invoked nothing. A program that stops reading a readable socket -- qb does, by design, for
-  a suspended reader and a size guard -- had its next park not park. The same for a descriptor epoll refuses (EPERM, a
-  regular file): its place on the backend's list made the next pass non-blocking, and that pass took it off and ended.
-  A blocking wait whose events fed nothing now waits again for the time left to its deadline -- `wait_deadline()` and
+  --, so a watcher stopped on a descriptor that stays open and ready left it in the kernel's set: the next blocking wait
+  returned at once with that descriptor's event, which `epoll_poll` answered with the removal and fed to nobody, and the
+  pass ended there, nothing to invoke and its timer unfired -- once per such stop; with `EVRUN_ONCE`, a pass that
+  returns early having invoked nothing. A program that stops reading a readable socket -- qb does, by design, for a
+  suspended reader and a size guard -- had its next park not park. The same for a descriptor epoll refuses (EPERM, a
+  regular file): its place on the backend's list made the next pass non-blocking, and that pass took it off and ended. A
+  blocking wait whose events fed nothing now waits again for the time left to its deadline -- `wait_deadline()` and
   `wait_left()`, as select, kqueue and linux aio make a wait again: never more than the whole wait --; a non-blocking
   pass, an interrupted wait, and a wait after which the loop's kernel state must be made again (a stale generation, a
-  removal the kernel refused) end the pass as before, and the clock is read only on that path (and, as before it,
-  under an io collect interval). A non-blocking pass is upstream's: the NOWAIT pass over a quiet socket measures 98.0
-  and 98.5 ns before, 98.6 and 98.0 after with g++-14 (two copies of each build, twelve rounds in a shuffled order, the
-  median of each; written as one function with the wait made again it measured 3 % more, 98 against 101 ns, and the
-  wait is now inlined into the pass's two paths -- forced for g++, clang, MSVC and clang-cl alike: libecb's
-  `ECB_GCC_VERSION` reads 0 under clang, so the attribute was a hint there, and clang 19 had kept the wait a function
-  of its own, called from the pass: 100.9 and 100.7 ns before, 100.0 and 99.8 after, measured the same way).
-  `test-loops` holds it on every backend the build has: a pipe's byte told once and left unread, a regular file of one
-  octet, and a datagram socket holding one datagram, each watcher stopped, then a 100 ms timer and one `EVRUN_ONCE` --
-  epoll returned at once, poll, select, io_uring and kqueue waited. Over wepoll on Windows, where this backend is qev's
-  default, it never arose: `ev_io_stop()` takes the last watcher's socket out of wepoll's set at once (Huly QB-317),
-  and `test-wepoll` pins one wait per pass after such a stop -- a byte told and left unread, one that arrives after the
-  stop, a quiet socket --, where a socket kept in wepoll's set has the backend wait again (MSVC and clang-cl: two
-  waits with that removal deleted, one with it); and that each such pass waits for its deadline, its timer fired,
-  which holds there since wepoll's own wait ends at its deadline (the wepoll entry below). A removal the kernel
-  refuses -- a descriptor closed while a dup keeps its file, another file at its number -- asks for the kernel's state
-  to be made again and ends the pass, as before: `test-loops` counts the waits of that pass, one, where a wait made
-  again would return the same event at once. A watcher another thread starts while the wait runs (under
-  `EV_RELEASE_CB`): its descriptor's stale event is answered with the removal, and the wait goes on until what libev's
-  threading contract asks of that thread wakes it (`ev_async_send()`); the reify that follows the pass adds the
-  descriptor (`test-linux-internals`) -- upstream's pass ended at that stale event, by accident.
+  removal the kernel refused) end the pass as before, and the clock is read only on that path (and, as before it, under
+  an io collect interval). A non-blocking pass is upstream's and costs what it did (about 98 ns over a quiet socket with
+  g++-14, 100 ns with clang 19): the wait is inlined into the pass's two paths, forced for g++, clang, MSVC and clang-cl
+  alike -- libecb's `ECB_GCC_VERSION` reads 0 under clang, so the attribute was a hint there --, where one function with
+  the wait made again cost that pass 3 %. `test-loops` holds it on every backend the build has: a pipe's byte told once
+  and left unread, a regular file of one octet, and a datagram socket holding one datagram, each watcher stopped, then a
+  100 ms timer and one `EVRUN_ONCE` -- epoll returned at once, poll, select, io_uring and kqueue waited. Over wepoll on
+  Windows, where this backend is qev's default, it never arose: `ev_io_stop()` takes the last watcher's socket out of
+  wepoll's set at once (Huly QB-317), and `test-wepoll` pins one wait per pass after such a stop -- a byte told and left
+  unread, one that arrives after the stop, a quiet socket --, where a socket kept in wepoll's set has the backend wait
+  again; and that each such pass waits for its deadline, its timer fired, which holds there since wepoll's own wait ends
+  at its deadline (the wepoll entry below). A removal the kernel refuses -- a descriptor closed while a dup keeps its
+  file, another file at its number -- asks for the kernel's state to be made again and ends the pass, as before:
+  `test-loops` counts the waits of that pass, one, where a wait made again would return the same event at once. A
+  watcher another thread starts while the wait runs (under `EV_RELEASE_CB`): its descriptor's stale event is answered
+  with the removal, and the wait goes on until what libev's threading contract asks of that thread wakes it
+  (`ev_async_send()`); the reify that follows the pass adds the descriptor (`test-linux-internals`) -- upstream's pass
+  ended at that stale event, by accident.
 - **Windows: a blocking pass over wepoll ends at its timer (qb Huly QB-1283).** wepoll's `port_wait()` took
   `GetQueuedCompletionStatusEx()`'s own time-out for the end of its wait, and measured a wait it made again -- after a
   completion that brought no event -- on `GetTickCount64()`, the system tick; and that call can return before its
-  time-out: seen up to 9.3 ms early on a 100 ms one, 4 of 1200 timed waits of a clang-cl build (the mechanism is not
-  established). The loop's pass then ended with its timer not due and nothing invoked -- an `EVRUN_ONCE` caller got a
-  pass that told nothing: in `test-wepoll`'s case 9, 4 of 400 passes of a leg under MSVC and as many under clang-cl,
-  and a pass that watched no socket at all among others. `port_wait()` now waits again after any return that brought
-  no event, its own time-out included, until `QueryPerformanceCounter` -- the clock the loop judges its timers on --
-  reaches the deadline: the time-out converted to counter ticks, and what is left of it back to milliseconds for each
-  wait made again, each rounded up, so a wait is never short and never asks 0 while a tick is left. It is still one
-  wait of the loop's (its release callback runs once per pass), and a wait after which the loop's kernel state is
-  made again still ends the pass, as on every platform (the epoll entry above). A non-blocking wait and an infinite
-  one read no clock (the non-blocking pass over a quiet socket: 240.3 ns against 239.2 before with MSVC, 238.5
-  against 239.9 with clang-cl, medians of five runs); a timed one reads the counter once -- 12.3 ns against
-  `GetTickCount64()`'s 1.5 --, and once more after each return that brought no event: the timed pass that returns at
-  once with an event, about 1 µs, read 1005.4 against 998.5 ns with MSVC and 984.7 against 985.5 with clang-cl, within
-  its spread. `test-wepoll` asserts that each pass of its case 9 ends with its timer fired (400 passes a leg under
-  MSVC and clang-cl: none unfired), and that each leg's median pass ends under 160 ms -- the timer's 100, a system
-  tick for the call and one for a wait made again, and slack for a loaded host; a wait to twice its deadline reads
-  about 200, and the baseline leg waits through the same `port_wait()`, so only an absolute bound sees it. A build in
-  which the call returns at half its time-out holds the first: every pass of the case ended with its timer unfired
-  before (120 of 120 under each compiler), none after; one whose first call returns half a millisecond before its
-  deadline holds the arithmetic: over three runs of `test-wepoll`, 120 or 121 waits made again under each compiler,
-  none a wait of 0, where a conversion that truncates made over 120 000 of them -- a spin to the deadline.
-  `test-win32-internals`, which compiles `wepoll.c` into itself, asserts the two conversions at 10 MHz, 3 579 545 Hz
-  and 2.4 GHz: one tick left is a wait of 1 ms, a millisecond and a tick 2, a time-out of 1 ms never fewer ticks than
-  it lasts; a conversion that truncates fails it.
-- **io_uring built without a monotonic clock: poll(2)'s timeout ends the wait, and a wait made again is never more
-  than the whole wait (qb Huly QB-1283).** The deadline timerfd runs on `CLOCK_MONOTONIC` and was armed absolute with
-  the loop's time, which in a build without a monotonic clock (`EV_USE_MONOTONIC 0`, or a kernel that refuses one) is
-  the wall clock -- decades ahead of the monotonic clock: it never fired, and poll(2)'s timeout was the only wake. A
-  wall clock stepped back under that wait left more than the whole wait to the deadline, and the wait made again after
-  the timeout lasted the step: a 0.4 s timer and a 5 s step back made a pass of about 5.4 s. A poll(2) that slept its
+  time-out: seen up to 9.3 ms early on a 100 ms one (the mechanism is not established). The loop's pass then ended with
+  its timer not due and nothing invoked -- an `EVRUN_ONCE` caller got a pass that told nothing, a pass that watched no
+  socket at all among others. `port_wait()` now waits again after any return that brought no event, its own time-out
+  included, until `QueryPerformanceCounter` -- the clock the loop judges its timers on -- reaches the deadline: the
+  time-out converted to counter ticks, and what is left of it back to milliseconds for each wait made again, each
+  rounded up, so a wait is never short and never asks 0 while a tick is left. It is still one wait of the loop's (its
+  release callback runs once per pass), and a wait after which the loop's kernel state is made again still ends the
+  pass, as on every platform (the epoll entry above). A non-blocking wait and an infinite one read no clock (the
+  non-blocking pass over a quiet socket costs what it did, about 240 ns); a timed one reads the counter once -- 12.3 ns
+  against `GetTickCount64()`'s 1.5 --, and once more after each return that brought no event: the timed pass that
+  returns at once with an event, about 1 µs, costs what it did within its spread. `test-wepoll` asserts that each pass
+  of its case 9 ends with its timer fired, and that each leg's median pass ends under 160 ms -- the timer's 100, a
+  system tick for the call and one for a wait made again, and slack for a loaded host; a wait to twice its deadline
+  reads about 200, and the baseline leg waits through the same `port_wait()`, so only an absolute bound sees it.
+  `test-win32-internals`, which compiles `wepoll.c` into itself, asserts the two conversions at 10 MHz, 3 579 545 Hz and
+  2.4 GHz: one tick left is a wait of 1 ms, a millisecond and a tick 2, a time-out of 1 ms never fewer ticks than it
+  lasts; a conversion that truncates fails it.
+- **io_uring built without a monotonic clock: poll(2)'s timeout ends the wait, and a wait made again is never more than
+  the whole wait (qb Huly QB-1283).** The deadline timerfd runs on `CLOCK_MONOTONIC` and was armed absolute with the
+  loop's time, which in a build without a monotonic clock (`EV_USE_MONOTONIC 0`, or a kernel that refuses one) is the
+  wall clock -- decades ahead of the monotonic clock: it never fired, and poll(2)'s timeout was the only wake. A wall
+  clock stepped back under that wait left more than the whole wait to the deadline, and the wait made again after the
+  timeout lasted the step: a 0.4 s timer and a 5 s step back made a pass of about 5.4 s. A poll(2) that slept its
   timeout out now ends the wait, as select's, kqueue's, linux aio's and epoll's own timeouts end theirs: rounded up to
-  the millisecond from the pass's deadline, it measured the whole wait on the kernel's monotonic clock (with a
-  monotonic loop clock nothing changes: the time left there is none -- a probe counted 1159 such polls in qb's loop
-  tests, the timerfd left unarmed to make them: 0 s left in each). The wait is made again only after completions that
-  change nothing, bounded as select's, kqueue's and linux aio's waits made again are (`wait_left()`: never more than
-  the whole wait, a step back absorbed once) -- bounded alone, after poll(2)'s timeout, it was a whole wait more, the
-  pass 0.8 s. The timerfd is armed only when the loop's clock is its own -- in a build without one poll(2)'s timeout is
-  the wake, to the millisecond, as it already was in effect, less a `timerfd_settime()` for nothing (measured on Linux
-  6.6, 300 timers of 60 ms and a fraction, three times in each of two sessions: 0.73 to 0.77 ms late at the median and
-  1.15 to 1.17 ms at the ninth decile, against 0.23 to 0.29 ms and 0.31 to 0.41 ms in a build with a monotonic clock,
-  its timerfd armed). `test-wallclock` holds both, each on a thread of its own: the clock stepped back by another
-  thread 0.1 s into the wait (a signal ends the pass on this backend) -- the pass ends at its 0.4 s, as select's,
-  epoll's and linux aio's do --, and stepped back as the pass submits a stopped watcher's removal, whose completions
-  change nothing -- the wait made again ends the pass at its 0.4 s. Every qb build has a monotonic clock: this is an
-  embedder's build.
+  the millisecond from the pass's deadline, it measured the whole wait on the kernel's monotonic clock (with a monotonic
+  loop clock nothing changes: the time left there is none. The wait is made again only after completions that change
+  nothing, bounded as select's, kqueue's and linux aio's waits made again are (`wait_left()`: never more than the whole
+  wait, a step back absorbed once) -- bounded alone, after poll(2)'s timeout, it was a whole wait more, the pass 0.8 s.
+  The timerfd is armed only when the loop's clock is its own -- in a build without one poll(2)'s timeout is the wake, to
+  the millisecond, as it already was in effect, less a `timerfd_settime()` for nothing (about 0.75 ms late at the
+  median, against 0.25 ms in a build with a monotonic clock, its timerfd armed). `test-wallclock` holds both, each on a
+  thread of its own: the clock stepped back by another thread 0.1 s into the wait (a signal ends the pass on this
+  backend) -- the pass ends at its 0.4 s, as select's, epoll's and linux aio's do --, and stepped back as the pass
+  submits a stopped watcher's removal, whose completions change nothing -- the wait made again ends the pass at its 0.4
+  s. Every qb build has a monotonic clock: this is an embedder's build.
 - **linux aio: a blocking pass waits for its deadline after a watcher was stopped on a descriptor its epoll fallback
   watches (qb Huly QB-1283).** The descriptors `io_submit` refuses -- a terminal, polled for input -- are watched in an
   embedded epoll set, and the set through its own descriptor's aio poll. A watcher stopped on one of them has it taken
@@ -357,8 +331,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   says: fed a watcher -- by the descriptors' masks, so that a watcher another thread changed during the wait still
   ends the pass, as on epoll --, or asked for the kernel's state to be made again, it ends the pass; fed nobody, the
   set's poll -- one-shot, spent -- is submitted again at once and the wait goes on for the time left. A non-blocking
-  pass makes one compare more, and reads 0.2 to 0.3 ns (1 %) more with clang 19 and g++-14 over alignment families of
-  each build -- not that compare's cost: a copy without it on that pass measured the same. `test-linux-internals` holds
+  pass makes one compare more, within 1 % of its cost. `test-linux-internals` holds
   it on a pseudo-terminal: the completion found as the pass begins, the wait that goes on seeing a second terminal made
   ready then, and a completion in the wait for a terminal no watcher wants.
 - **A Windows build's `ev_config.h` says `EV_USE_SELECT 0` (qb Huly QB-1283).** The CMake script set it to 1 there, "a
@@ -393,13 +366,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   the four-argument check hold it; unloaded, `r9` and `r8` hold the function's own arguments -- the mask's address,
   refused as a size by the first half of the six-argument check, and the timeout, 0, a mask the kernel takes with any
   size, which its second half is then not refused; a kernel or a filter that refuses every signal-mask size the check
-  knows skips the six-argument check alone. Measured, built for size with GCC and Clang at -O2 and -O0, plain and under
-  ThreadSanitizer: against libev's macro the four-argument check fails in all eight builds and the six-argument one in
-  six (at GCC's -O0 the register still held the value it was given), and the disassembly shows the registers unloaded at
-  the call sites; a macro that loaded every register but evaluated the arguments between the loads left, with GCC under
-  ThreadSanitizer, a sanitizer call between the loads and the `syscall` -- its run failed at -O0 and passed at -O2 by
-  luck --; the function passes in all eight, every `syscall` it makes preceded by the loads of `r10`, `r8` and `r9` with
-  no call after them.
+  knows skips the six-argument check alone.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer
@@ -427,7 +394,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   NOWAIT passes over a far periodic make no poll, stopped or not (one each on the base); beside a quiet pipe every pass
   still polls and the pipe alone counts; a blocking pass is still woken by the timerfd turning readable and runs its
   callback; a NOWAIT pass made at the read `ev_timer_next` names, the wall clock moved 10 s, reschedules the periodics
-  with no poll. Twelve checks, six red on the base.
+  with no poll.
 
 - **The inotify fd's watcher runs while a path is watched and stops with the last watch, and the linux aio backend's own
   epoll watcher no longer counts in `ev_io_count` (Huly QB-1277).** `infy_init` started the watcher of the inotify fd
@@ -443,9 +410,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   which now forces the linux aio backend on beside the timerfd: nine on the inotify watcher (counted and delivering
   while a file is watched; stopped, uncounted and making no poll beside a far timer after the last stop; the referenced
   count balanced; the queued events of a removed watch calling nobody when the next watch restarts it, which then
-  delivers; `infy_fork` with a watch and without one), three of them red on the base; three on linux aio (a fresh loop
-  counts nothing, a hundred NOWAIT passes beside a far timer make no poll, a quiet pipe counts 1 and delivers), all three
-  red on the base. 24 checks, 12 red on a79c5fa9.
+  delivers; `infy_fork` with a watch and without one); three on linux aio (a fresh loop
+  counts nothing, a hundred NOWAIT passes beside a far timer make no poll, a quiet pipe counts 1 and delivers).
 
 - **On Apple the loop's timers run on `CLOCK_MONOTONIC_RAW`, the clock `std::chrono::steady_clock` reads, so a timer no
   longer ends before its delay measured on it (Huly QB-1181).** `get_clock` read `CLOCK_MONOTONIC`, which on Apple is
@@ -463,33 +429,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   its sample to the loop's time with `>=`, not `>`: with a clock whose tick is about one pass long (41.7 ns here,
   against a ~24 ns pass) the same reading comes back several passes in a row, and "is it later" was a coin toss the
   predictor lost, 1.5 ns a pass; `>=` sends an equal reading the way a later one goes, so the branch is taken on every
-  pass unless the clock steps back, on every architecture, and the loop's clock still never steps back. The first form
-  of this fix took the later of the two without a branch (`mono > mn_now ? mono : mn_now`), which on x86 put a load and a
-  4-cycle `maxsd` on the dependency chain of everything after it, where the branch was never missed: `timer+set` 21.3 ->
-  22.4 ns and `timer+set0` 8.9 -> 10.4 on an i9-12900K under g++ 14 (3 copies a side, 8 rounds, seeded order, A/A at most
-  1.9 %); with `>=` both read what they read before this change, `timer+set` 21.3 -> 21.3 ns and `timer+set0` 9.0 -> 9.0,
-  ratios 1.000 with CIs [0.988, 1.007] and [0.973, 1.023], and every other shape level (the same host, 4 sides, 96
-  launches). `bench/bench-pass.c` with the branchless form, control against candidate on an M4 (3
-  copies a side, 12 rounds, seeded order, quiet host; A/A at most 2.8 %): `empty` 24.80 -> 23.30 ns, `timer` 25.30 ->
-  23.70, `now` 20.25 -> 16.10, `arm+now` 23.10 -> 19.30, `timer+set` 24.80 -> 24.40 (no measurable difference; +6.0 %
-  with `>`), `timer+set0` 10.80 -> 9.90, `gate` level. Read on the M4 (Apple clang 21, the same protocol, 10 rounds,
-  A/A at most 3.0 %), `>=` holds once the comparison carries no `ecb_expect`: with the hint, Apple clang's cold-code
-  splitting moved the whole monotonic path into an outlined call (`ev_now_set.cold.1`, a call and two frames a pass),
-  `timer+set0` 9.90 -> 11.00 ns against the branchless form (+11 %, CI [1.095, 1.131]); without it the comparison is
-  inline (`fcmp; b.lt` and the store, as x86's `comisd; jb`), `timer+set` 25.00 -> 24.55 ns (-1.8 %), `timer+set0`
-  9.90 -> 9.95 (level), every other shape level, and `>` at the same clock reads 26.80 (+7.2 %, the coin toss, in the
-  same session). MSVC compiles the same code either way (`ecb_expect` is empty there). Re-read on x86 under g++ 14
-  (an i9-12900K, `bench-pass` at 3cf924c, 25f4d97, 8d47145 and this form, 3 physical copies a side, 8 rounds in a
-  seeded order, A/A at most 1.7 %), the hint is what keeps the common store as the fall-through there: without it g++
-  lays the keep case out as the fall-through and the store as an out-of-line block, a taken jump there and a taken jump
-  back on every pass, `timer+set0` 8.80 -> 9.75 ns (+10.8 %, CI [1.090, 1.137]), `timer+set` level behind its clock
-  read. So the compare carries `ecb_expect_true` everywhere but Apple clang (`defined(__clang__) && defined(__APPLE__)`,
-  where the line is 8d47145's): `timer+set0` 8.80 ns again (1.000 [0.989, 1.029]), every other shape level; clang 19 on
-  Linux compiles the two forms to the same bytes, MSVC 19.51 to the same 33 instructions. A timer across a system
-  sleep behaves as before: both clocks count the sleep. `ev_clock_now` returns the new clock; `docs/ev.pod` says so.
-  Test `test_clock_source` (`tests/test-loops.c`: 1000 readings of `ev_clock_now()`, each between two readings of the
-  clock `steady_clock` reads on the platform; unconditional floor 58 -> 59), red with the old clock on macOS by 8.34 s
-  and with `CLOCK_UPTIME_RAW` by the host's 700 238 s of sleep.
+  pass unless the clock steps back, on every architecture, and the loop's clock still never steps back. On Apple the
+  pass is as fast or faster, the clock read being cheaper; on x86 under g++ 14 every shape of `bench/bench-pass.c` reads
+  what it read before this change. The comparison carries `ecb_expect_true` everywhere but Apple clang: there the hint
+  made its cold-code splitting move the monotonic path into an outlined call, and without it g++ lays the common store
+  out of line; clang 19 on Linux compiles the two forms to the same bytes, MSVC to the same instructions. A timer across
+  a system sleep behaves as before: both clocks count the sleep. `ev_clock_now` returns the new clock; `docs/ev.pod`
+  says so. Test `test_clock_source` (`tests/test-loops.c`: 1000 readings of `ev_clock_now()`, each between two readings
+  of the clock `steady_clock` reads on the platform; unconditional floor 58 -> 59), red with the old clock on macOS and
+  with `CLOCK_UPTIME_RAW`.
 
 ## [5.2.0] — 2026-10-25
 

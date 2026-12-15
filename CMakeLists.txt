@@ -902,6 +902,18 @@ if (QB_EV_BUILD_TESTS AND TARGET qev AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND 
     set_tests_properties(linux-internals PROPERTIES TIMEOUT 60)
 endif ()
 
+if (QB_EV_BUILD_TESTS AND TARGET qev AND NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test-wallclock.c")
+    add_executable(qev-test-wallclock tests/test-wallclock.c)
+    target_include_directories(qev-test-wallclock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/include)
+    target_compile_definitions(qev-test-wallclock PRIVATE QB_EV_CONFIG_H=${QB_EV_CONFIG_INCLUDE} QB_EV_BUILDING_LIBRARY=1)
+    target_link_libraries(qev-test-wallclock PRIVATE ${PLATFORM_LIBS})
+    if (QB_EV_STRICT_WARNINGS AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(qev-test-wallclock PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif ()
+    add_test(NAME wallclock COMMAND qev-test-wallclock)
+    set_tests_properties(wallclock PROPERTIES TIMEOUT 60)
+endif ()
+
 # The C++ wrapper (ev++.h) and the libevent compatibility layer (event.c) have suites of their own,
 # and only scripts/test-build-matrix.sh ran them -- on Linux and macOS: ctest is all the Windows CI
 # runs (Huly QB-1071). Registered here, they run wherever the library is tested; the matrix keeps

@@ -3006,6 +3006,36 @@ get_clock(void) {
     return ev_time();
 }
 
+/* The deadline of the blocking wait a backend begins: the loop's own time, which ev_run sized the wait against, plus
+ * the wait -- or, under an io collect interval (ev_set_io_collect_interval: ev_run sleeps first, mn_now left where it
+ * was, and sizes the wait that follows from the clock), the clock read as the wait begins (qb Huly QB-1283, review 49
+ * m1). select, kqueue, linux aio, and the timerfd io_uring arms for its wait (review 50 m2). */
+inline_size ev_tstamp
+wait_deadline(EV_P_ ev_tstamp timeout) {
+    return (ecb_expect_false(io_blocktime) ? get_clock() : mn_now) + timeout;
+}
+
+/* The time left of the blocking wait a backend began against `*deadline` (wait_deadline()), for the wait made again
+ * after an interruption: none left is 0 -- one call that does not wait --, and never more than the whole wait. Without
+ * a monotonic clock the loop's time is the wall clock, and one stepped back leaves more than the whole wait: the step
+ * is absorbed, once per step -- the deadline moved to the whole wait from now --, so that the pass ends at most one
+ * whole wait past the retry that saw the step, whatever interrupts it afterwards, short of another step (the deadline
+ * left where it was, every retry was the whole wait again until the stepped clock caught up; qb Huly QB-1283, review
+ * 48 m1, review 49 d1, review 50 d3). select, kqueue, linux aio -- and ev_run, for what an io collect interval's sleep
+ * left of the wait it planned (review 50 d2). */
+inline_size ev_tstamp
+wait_left(ev_tstamp *deadline, ev_tstamp whole) {
+    ev_tstamp const now  = get_clock();
+    ev_tstamp const left = *deadline - now;
+
+    if (ecb_expect_false(left > whole)) { /* a wall clock stepped back: this step absorbed */
+        *deadline = now + whole;
+        return whole;
+    }
+
+    return left < 0. ? 0. : left;
+}
+
 #if EV_MULTIPLICITY
 ev_tstamp
 ev_now(EV_P) EV_NOEXCEPT {

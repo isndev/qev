@@ -95,6 +95,42 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   blocking pass at once; in a build without assertions, a killed descriptor told without waiting): under kqueue the
   first three pin it and the kill leg holds the retry (a retry that waited after a kill went red there); the kqueue legs
   are required wherever kqueue is built in.
+- **An interrupted wait of select and kqueue waits for the time left, never the whole timeout again (qb Huly QB-1283).**
+  Both retry a wait a signal interrupts -- bounded, 255 times -- and each retry re-armed the whole timeout: a handled
+  signal of a shorter period than the timeout (a profiler's SIGPROF, an interval timer's SIGALRM) kept the wait from
+  ever completing, and the pass returned about 255 periods late -- 7.7 s for a 0.4 s timer under a 30 ms signal --,
+  kqueue being macOS's default backend. A retry now waits for the time left to the deadline the loop sized the wait
+  against: its own time -- read in `ev_run` once the prepare watchers ran and the pass's changes were made, as it sizes
+  the wait -- plus that wait, so that no pass reads the clock once more and only a retry does; or, under an io collect
+  interval (`ev_set_io_collect_interval()`: `ev_run` sleeps it first, its time left where it was, and sizes the wait
+  that follows from the clock), the clock read as the wait begins -- the loop's time plus the shortened wait lay that
+  sleep before the wait's end, and a wait interrupted past it was not made again, the pass ending there with its timer
+  unfired (`wait_deadline()`). None left, one more call that does not wait; never more than the whole wait, since a loop
+  built without a monotonic clock reads the wall clock, which steps back -- and that step is absorbed, once per step,
+  the deadline moved to the whole wait from the retry that saw it: the pass ends at most one whole wait past that retry,
+  where a deadline left in place made every retry the whole wait again until the stepped clock caught up (about 5.4 s
+  for a 0.4 s timer, a 5 s step and a 30 ms signal). Whether a wait has a deadline is a flag of its own, never the
+  deadline's value: a wall clock at or before the epoch gives a deadline of 0 or less, which read as "none" -- every
+  retry the whole timeout again. One helper, `wait_left()`, for select, kqueue and linux aio's wait after a wake that
+  tells nothing -- whose deadline is taken only once a wait is made: a pass its ring answered reads no clock.
+  `test-loops` holds it on each: signals every 30 ms from 0.26 s into the pass, which ends at its 0.4 s timer, never
+  later -- a deadline taken at the first interruption would end it at 0.66 s --, one signal whose handler outlasts the
+  deadline, the pass then ending at once with its timer, and one signal in the wait that follows a 0.15 s collect
+  interval's sleep -- armed from the loop's release callback as that wait begins: it lands inside the wait while the
+  sleep left 50 ms of it, and a try whose sleep left less is made again --, the pass ending at its timer; epoll, poll,
+  event ports, io_uring and linux aio end the pass at the interruption, as
+  libev's do. `test-wallclock` (new, every host but Windows; a build without select skips its legs, named, and one that
+  has a backend to check and ran no leg of it says so by a `FAIL` line) compiles `ev.c` without a monotonic clock and
+  steps the wall clock five seconds back while the pass waits under a signal every 30 ms: the pass ends one whole wait
+  past the retry that saw the step; then it puts the wall clock before the epoch, and the pass ends at its timer.
+  `test-linux-internals` makes linux aio's wake that tells nothing again under an io collect interval: the pass waits on
+  to its timer. Each leg is judged on a try whose signal landed inside the wait -- at or after the first run of the
+  loop's release callback, and before the leg's bound --, three tries at most: a host may deliver a timer signal late,
+  as a macOS CI runner did. The legs whose signal is for an io collect interval's SLEEP (the entry below) are judged the
+  other way round: on a try whose signal landed before that first run -- in the sleep --, and, where it is to cut the
+  sleep short, whose wait began before 0.14 s; their signal is armed for 10 ms, that runner having delivered one armed
+  for 50 ms at 0.107 to 0.126 s. `test-loops` writes its lines unbuffered: a check that aborts keeps every line
+  printed before it.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

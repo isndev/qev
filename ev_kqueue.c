@@ -75,6 +75,13 @@ static void
 kqueue_poll(EV_P_ ev_tstamp timeout) {
     int             res, i, errors, round;
     ev_tstamp       blocktime = timeout;
+    /* an interrupted wait waits for the time left to this deadline (Huly QB-1283): the loop's own time, which the wait
+       was sized against -- no clock read more, but whenever an io collect interval is set, its sleep taken or not
+       (wait_deadline()) --, moved by wait_left() alone, when a wall clock stepped back. Whether the wait has one is a
+       flag, never the deadline's own value: a wall clock at or before the epoch gives a deadline of 0 or less, and read
+       as "none" it made every retry the whole timeout again (review 50 d10) */
+    int const       timed     = timeout > 0.;
+    ev_tstamp       deadline  = timed ? wait_deadline(EV_A_ timeout) : 0.;
     struct timespec ts;
 
     /* A kevent() call whose changelist met an error returns that error alone: the kernel neither scans for
@@ -109,6 +116,11 @@ kqueue_poll(EV_P_ ev_tstamp timeout) {
                 /* Do not clear kqueue_changecnt until kevent consumes the changelist; retry bounded EINTR storms. */
                 if (ecb_expect_false(eintr >= 255))
                     break;
+                /* qev (Huly QB-1283): for the time LEFT, never the whole timeout -- each interruption re-armed it,
+                 * and a handled signal of a shorter period kept the wait from ever completing (the pass ~255 periods
+                 * late). None left: one more kevent() that does not wait. A kill's cut stays (blocktime 0). */
+                if (timed && blocktime > 0.)
+                    blocktime = wait_left(&deadline, timeout);
             }
         }
         EV_ACQUIRE_CB;

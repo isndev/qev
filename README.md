@@ -214,15 +214,21 @@ The loop's contract:
   the wake-up handshake with a full fence and polled a backend with nothing to poll; a
   timers-only loop now passes in 22 ns where it took 51, and a loop with no fd watcher pays
   no backend poll at all.
-- **A blocking pass that ends at its timer.** A wait that returns with nothing to tell — a
-  stopped watcher's stale event, a completion that fed no watcher, an io collect interval's
+- **A blocking pass that waits to its deadline.** A wait that returns with nothing to tell —
+  a stopped watcher's stale event, a completion that fed no watcher, an io collect interval's
   sleep cut short, a Windows `GetQueuedCompletionStatusEx()` that returned before its
-  time-out — is made again for what the deadline leaves, so an `EVRUN_ONCE` pass with
-  nothing ready ends with its timer fired, on Windows too. Two waits still end the pass
-  before its timer, as before and by decision: an interrupted one on POSIX (a signal's
-  `EINTR` on epoll, poll, event ports, io_uring and linux aio; select and kqueue wait
-  again for what is left, 255 interruptions at most), and one after which the loop's
-  kernel state is made again (an event of a stale generation, a removal the kernel refuses).
+  time-out — is made again for what the deadline leaves, on Windows too. The deadline is
+  the next timer, but never further than the loop's longest wait, `MAX_BLOCKTIME`, 0.743 s,
+  unless the loop has a monotonic clock and either a timerfd or no periodics (the default
+  builds of qev and qb have neither): an `EVRUN_ONCE` pass with nothing ready ends with its
+  timer fired when that timer is due within it, and at the longest wait otherwise. These
+  still end a pass before its deadline, as before and by decision: an interrupted wait on
+  POSIX (a signal's `EINTR` on epoll, poll, event ports, io_uring and linux aio; select and
+  kqueue wait again for what is left, 255 interruptions at most); a wait after which the
+  loop's kernel state is made again (an event of a stale generation, a removal the kernel
+  refuses, kqueue's call that returned errors alone four times); linux aio's pass that
+  regrows its ring or falls back to epoll alone; and any wait of event ports, which make
+  none again.
 - **An embedder-supplied clock** (`ev_now_set`) and a pass that reads the clock once.
 - **Watcher counts the embedder can read without a call** (`ev_io_count_addr`,
   `ev_timer_count_addr`, `ev_periodic_count_addr`, `ev_active_count_addr`,

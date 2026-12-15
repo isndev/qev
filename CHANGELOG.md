@@ -278,6 +278,33 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   `EV_RELEASE_CB`): its descriptor's stale event is answered with the removal, and the wait goes on until what libev's
   threading contract asks of that thread wakes it (`ev_async_send()`); the reify that follows the pass adds the
   descriptor (`test-linux-internals`) -- upstream's pass ended at that stale event, by accident.
+- **Windows: a blocking pass over wepoll ends at its timer (qb Huly QB-1283).** wepoll's `port_wait()` took
+  `GetQueuedCompletionStatusEx()`'s own time-out for the end of its wait, and measured a wait it made again -- after a
+  completion that brought no event -- on `GetTickCount64()`, the system tick; and that call can return before its
+  time-out: seen up to 9.3 ms early on a 100 ms one, 4 of 1200 timed waits of a clang-cl build (the mechanism is not
+  established). The loop's pass then ended with its timer not due and nothing invoked -- an `EVRUN_ONCE` caller got a
+  pass that told nothing: in `test-wepoll`'s case 9, 4 of 400 passes of a leg under MSVC and as many under clang-cl,
+  and a pass that watched no socket at all among others. `port_wait()` now waits again after any return that brought
+  no event, its own time-out included, until `QueryPerformanceCounter` -- the clock the loop judges its timers on --
+  reaches the deadline: the time-out converted to counter ticks, and what is left of it back to milliseconds for each
+  wait made again, each rounded up, so a wait is never short and never asks 0 while a tick is left. It is still one
+  wait of the loop's (its release callback runs once per pass), and a wait after which the loop's kernel state is
+  made again still ends the pass, as on every platform (the epoll entry above). A non-blocking wait and an infinite
+  one read no clock (the non-blocking pass over a quiet socket: 240.3 ns against 239.2 before with MSVC, 238.5
+  against 239.9 with clang-cl, medians of five runs); a timed one reads the counter once -- 12.3 ns against
+  `GetTickCount64()`'s 1.5 --, and once more after each return that brought no event: the timed pass that returns at
+  once with an event, about 1 µs, read 1005.4 against 998.5 ns with MSVC and 984.7 against 985.5 with clang-cl, within
+  its spread. `test-wepoll` asserts that each pass of its case 9 ends with its timer fired (400 passes a leg under
+  MSVC and clang-cl: none unfired), and that each leg's median pass ends under 160 ms -- the timer's 100, a system
+  tick for the call and one for a wait made again, and slack for a loaded host; a wait to twice its deadline reads
+  about 200, and the baseline leg waits through the same `port_wait()`, so only an absolute bound sees it. A build in
+  which the call returns at half its time-out holds the first: every pass of the case ended with its timer unfired
+  before (120 of 120 under each compiler), none after; one whose first call returns half a millisecond before its
+  deadline holds the arithmetic: over three runs of `test-wepoll`, 120 or 121 waits made again under each compiler,
+  none a wait of 0, where a conversion that truncates made over 120 000 of them -- a spin to the deadline.
+  `test-win32-internals`, which compiles `wepoll.c` into itself, asserts the two conversions at 10 MHz, 3 579 545 Hz
+  and 2.4 GHz: one tick left is a wait of 1 ms, a millisecond and a tick 2, a time-out of 1 ms never fewer ticks than
+  it lasts; a conversion that truncates fails it.
 - **io_uring built without a monotonic clock: poll(2)'s timeout ends the wait, and a wait made again is never more
   than the whole wait (qb Huly QB-1283).** The deadline timerfd runs on `CLOCK_MONOTONIC` and was armed absolute with
   the loop's time, which in a build without a monotonic clock (`EV_USE_MONOTONIC 0`, or a kernel that refuses one) is

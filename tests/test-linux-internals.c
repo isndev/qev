@@ -468,7 +468,42 @@ static int aio_own_fd(unsigned *count, int *polls_far, int *piped) {
 #endif
 }
 
+/* A descriptor epoll_ctl refuses while a pass reifies -- ENOSPC, on a descriptor that is open, in every build -- is
+   killed there, its watcher stopped and told EV_ERROR: that pass has something to invoke and does not then wait its
+   timeout (Huly QB-1283, review 36 m1: it slept until the 0.5 s timer before telling it). Returns 1 when the kill was
+   told, 0 when it was not, -1 with no epoll loop or no pipe; *took is the pass's length. */
+static int  rk_told, rk_events;
+static void rk_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; ++rk_told; rk_events |= r; }
 static void rk_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; }
+static int reify_kill_wait(double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_EPOLL);
+    int             fds[2];
+    ev_io           w;
+    ev_timer        t;
+    ev_tstamp       began;
+    if (!l)
+        return -1;
+    if (pipe(fds) != 0) {
+        ev_loop_destroy(l);
+        return -1;
+    }
+    rk_told = rk_events = 0;
+    ctl_refuse_fd = fds[0];
+    began = ev_time();
+    ev_now_update(l);
+    ev_timer_init(&t, rk_timer_cb, 0.5, 0.); ev_timer_start(l, &t);
+    ev_io_init(&w, rk_io_cb, fds[0], EV_READ); ev_io_start(l, &w);
+    ev_run(l, EVRUN_ONCE); /* the reify refuses the pipe: killed, its EV_ERROR pending */
+    *took = ev_time() - began;
+    ctl_refuse_fd = -1;
+    ev_io_stop(l, &w);
+    ev_timer_stop(l, &t);
+    ev_loop_destroy(l);
+    close(fds[0]);
+    close(fds[1]);
+    return rk_told == 1 && (rk_events & EV_ERROR);
+}
+
 /* Linux aio's QB-1283 checks reach into the loop's aio state, which exists only where ev.c keeps the backend: with
    <linux/aio_abi.h>, io_getevents and epoll (review 40 m1: a build without them stopped here). */
 #if EV_USE_LINUXAIO
@@ -1190,6 +1225,22 @@ int main(void) {
             OK(count == 0, "a fresh linux aio loop counts no pollable fd: its own epoll fd's watcher is the loop's (QB-1277: 1)");
             OK(polls_far == 0, "a hundred NOWAIT passes of a linux aio loop beside a far timer make no backend poll (QB-1277: one each)");
             OK(piped, "a quiet pipe counts 1 there (QB-1277: 2), and a byte on it reaches its callback through NOWAIT passes");
+        }
+    }
+
+    {
+        double took = 0.;
+        char   name[240];
+        r = reify_kill_wait(&took);
+        if (r < 0 && !(ev_supported_backends() & EVBACKEND_EPOLL))
+            SKIP("a descriptor epoll refuses while a pass reifies", "epoll is not compiled in");
+        else if (r < 0) {
+            expected += 1;
+            OK(0, "a descriptor epoll refuses while a pass reifies: no epoll loop or no pipe, where epoll is compiled in");
+        } else {
+            expected += 1;
+            snprintf(name, sizeof name, "a descriptor epoll_ctl refuses with ENOSPC at the reify is told EV_ERROR without the pass waiting its 0.5 s timeout (%.3f s, QB-1283)", took);
+            OK(r == 1 && took < 0.25, name);
         }
     }
 

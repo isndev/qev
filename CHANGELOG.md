@@ -95,6 +95,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   blocking pass at once; in a build without assertions, a killed descriptor told without waiting): under kqueue the
   first three pin it and the kill leg holds the retry (a retry that waited after a kill went red there); the kqueue legs
   are required wherever kqueue is built in.
+- **A blocking pass whose changes killed a descriptor tells it without waiting (qb Huly QB-1283).** A descriptor the
+  backend refuses while `ev_run` makes the pass's changes is killed there, its watchers stopped and fed `EV_ERROR`: with
+  epoll, `epoll_ctl`'s ENOSPC (`fs.epoll.max_user_watches` reached) or ENOMEM on a descriptor that is open, in every
+  build, and EBADF, ELOOP or EINVAL in a build without assertions. An `EV_ERROR` callback that starts its watcher again
+  on a descriptor still refused has it told again at the next pass (below). The wait was then computed as if nothing
+  were pending, and the pass slept its whole timeout -- the next timer, or `MAX_BLOCKTIME` -- before telling the kill.
+  `ev_run` compares the pending count across `fd_reify` on a pass that can wait, and cuts that pass's wait when the
+  reify added to it; what was pending before is left as it was. `test-linux-internals` holds it (`epoll_ctl` refusing a
+  pipe with ENOSPC beside a 0.5 s timer).
 - **A watcher its `EV_ERROR` callback starts again is asked for again (qb Huly QB-1283).** `fd_kill` stops a refused
   descriptor's watchers and feeds them `EV_ERROR`; one the callback starts again with `ev_io_start` alone -- the same
   descriptor, the same events -- left the next `fd_reify` nothing that changed, and `backend_modify` was never called

@@ -95,6 +95,14 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   blocking pass at once; in a build without assertions, a killed descriptor told without waiting): under kqueue the
   first three pin it and the kill leg holds the retry (a retry that waited after a kill went red there); the kqueue legs
   are required wherever kqueue is built in.
+- **An io_uring blocking pass waits for its deadline after a watcher was stopped (qb Huly QB-1283).** Stopping a watcher
+  submits an `IORING_OP_POLL_REMOVE`, whose own completion -- and the one of the poll it cancels -- is posted as soon as
+  it is submitted -- for every watcher stopped or changed --: the next blocking pass found completions waiting, did not
+  sleep, found nothing in them to tell, and ended at once, its timer unfired. epoll, poll, select and kqueue wait there.
+  `iouring_cq_drain` returns how many completions changed the loop (an event fed, a descriptor killed or re-armed), and
+  `iouring_poll` waits again, for the time it has left, after a wake that changed nothing. `test-loops`' blocking leg (a
+  100 ms timer after a stopped watcher, one `EVRUN_ONCE`) holds it on every backend, and its ready leg (a pipe's byte
+  ends the pass at once) the count of what tells.
 - **A blocking pass whose changes killed a descriptor tells it without waiting (qb Huly QB-1283).** A descriptor the
   backend refuses while `ev_run` makes the pass's changes is killed there, its watchers stopped and fed `EV_ERROR`: with
   epoll, `epoll_ctl`'s ENOSPC (`fs.epoll.max_user_watches` reached) or ENOMEM on a descriptor that is open, in every
@@ -219,6 +227,25 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   the timer due at the end of that wait unfired -- 0.7 s late for a 2 s timer, a 0.15 s interval and 1.3 s spent before
   the pass. Upstream libev's, in the block the entry above rewrote. A sleep not taken is now none. `test-wallclock`
   holds it: the timer fires at its own time.
+- **io_uring: a blocking pass waits for its own deadline, not one its timerfd was left armed for (qb Huly QB-1283).**
+  The backend arms its timerfd again only for an EARLIER deadline -- a pass an event ended leaves it standing, so that
+  the next one, the same timer pending, need not arm it again --, and the timerfd may then stand armed for a deadline
+  the next pass does not have: a timer stopped or pushed back since, the idle timeout every request of a connection
+  moves. The poll's own timeout, the timerfd's completion and the test for waiting again were all read against that
+  standing deadline: such a pass ended when it passed, nothing told and its timer unfired -- `EVRUN_ONCE` returned early
+  having invoked nothing, a plain `ev_run` went round once more (upstream libev's rule). A pass now reads all three
+  against its OWN deadline: the timerfd's expiry is told apart in the drain and never ends a pass by itself, the clock
+  does, and one that came early has the wait made again for the time left -- the timerfd armed for the pass's deadline
+  and its one-shot poll submitted again first: one `timerfd_settime` and one `io_uring_enter`, on that path alone, where
+  the pass that ended there cost the same calls and a pass of the loop more. Measured over 300 such passes, three times,
+  on Linux 6.6: the wait made again ends 0.28 ms late at the median and 0.31 to 0.41 ms at the ninth decile, as a first
+  wait does there (0.23 to 0.29 ms and 0.31 to 0.40 ms); on poll(2)'s timeout alone -- the timerfd armed again, its poll
+  not -- it ends 0.74 to 0.79 ms late at the median and 1.2 ms at the ninth decile. Unchanged: a non-blocking pass arms
+  nothing, a pass whose deadline is earlier arms once, one whose deadline is the standing one makes no system call more
+  -- the NOWAIT pass over a quiet socket measures 23.2 to 23.8 ns before and 23.6 to 24.0 ns after, two million passes
+  five times --; a pass its timerfd ends reads the clock once more. `test-loops` holds it on two legs, each on a thread
+  of its own: a first pass with a 0.10 s timer ended by a pipe's byte, both stopped, then a pass with a 0.4 s timer --
+  which ended at 0.10 s, and at once when 0.15 s were spent between the two.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

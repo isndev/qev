@@ -1094,9 +1094,57 @@ static void collect_interval_pass_on(unsigned int flag, const char *backend) {
     OK(waited >= 0.14 && took >= 0.39 && took < 0.6 && iw_fired == 1, name);
     ev_loop_destroy(l);
 }
+/* A pass after one that left a deadline standing (review 51 m4: io_uring's timerfd, armed again only for an earlier
+   deadline; Linux only, as io_uring is). The first pass must have ended on the pipe with its 0.10 s timer unfired --
+   that is what leaves the timerfd standing --, and the check says where that deadline was as the second pass began:
+   a host that stalled between the two makes the leg "ahead" a second leg "behind", said, never a failure. The pipe's
+   byte is read by its callback, so that the descriptor is quiet when its watcher is stopped: the leg is about the
+   deadline alone, on any backend (left readable and open, a stopped descriptor ended the next pass at once on epoll,
+   which takes a descriptor out of the kernel's set only at the event that follows its stop -- upstream libev's, and
+   qev's until review 52 m3: such a wait now waits again, which the closed-descriptor legs hold). */
+static int st_pipe, st_first;
+static void st_pipe_cb(struct ev_loop *l, ev_io *w, int r) { char c; (void) l; (void) r; if (read(w->fd, &c, 1) == 1) ++st_pipe; }
+static void st_first_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; ++st_first; }
+static void standing_deadline_pass_on(unsigned int flag, const char *backend, int behind) {
+    char            name[520];
+    int             fds[2];
+    ev_io           p;
+    ev_timer        a, b;
+    ev_tstamp       began_first, began, took;
+    struct ev_loop *l = ev_loop_new(flag | EVFLAG_NOENV);
+    snprintf(name, sizeof name, "%s: a pass after one that left a deadline standing, that deadline %s", backend, behind ? "already behind" : "still ahead");
+    if (!l) { SKIP(name, "the backend is not available on this host"); return; }
+    if (ev_backend(l) != flag || pipe(fds) != 0) { OK(0, name); ev_loop_destroy(l); return; }
+    (void) !write(fds[1], "x", 1);
+    ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the passes measured */
+    st_pipe = st_first = 0;
+    ev_now_update(l);
+    ev_timer_init(&a, st_first_cb, 0.10, 0.); ev_timer_start(l, &a);
+    ev_io_init(&p, st_pipe_cb, fds[0], EV_READ); ev_io_start(l, &p);
+    began_first = ev_clock_now();
+    ev_run(l, EVRUN_ONCE); /* sized for the 0.10 s timer, ended at once by the pipe */
+    ev_io_stop(l, &p);
+    ev_timer_stop(l, &a);
+    while (behind && ev_clock_now() < began_first + 0.15)
+        msleep(10);
+    iw_fired = 0;
+    ev_now_update(l);
+    ev_timer_init(&b, iw_timer_cb, 0.4, 0.); ev_timer_start(l, &b);
+    began = ev_clock_now();
+    ev_run(l, EVRUN_ONCE);
+    took = ev_clock_now() - began;
+    ev_timer_stop(l, &b);
+    snprintf(name, sizeof name, "%s: a pass an event ended left a deadline standing 0.10 s from its start, its timer stopped since; the next pass, that deadline %s as it begins (%.3f s after the first), ends at its own 0.4 s timer and not at the standing one (%.3f s)", backend, began - began_first < 0.10 ? "still ahead" : "already behind", (double) (began - began_first), (double) took);
+    OK(st_pipe == 1 && st_first == 0 && took >= 0.39 && took < 0.6 && iw_fired == 1, name);
+    close(fds[0]);
+    close(fds[1]);
+    ev_loop_destroy(l);
+}
 struct iw_leg { unsigned int flag; const char *name; int ends_pass; };
 static void iw_leg_run(void *p) { struct iw_leg *g = (struct iw_leg *) p; interrupted_wait_on(g->flag, g->name, g->ends_pass, IW_PLAIN); }
 static void iw_collect_leg_run(void *p) { struct iw_leg *g = (struct iw_leg *) p; collect_interval_pass_on(g->flag, g->name); }
+static void st_ahead_leg_run(void *p) { struct iw_leg *g = (struct iw_leg *) p; standing_deadline_pass_on(g->flag, g->name, 0); }
+static void st_behind_leg_run(void *p) { struct iw_leg *g = (struct iw_leg *) p; standing_deadline_pass_on(g->flag, g->name, 1); }
 #endif
 static void test_interrupted_wait(void) {
     static const struct { unsigned int flag; const char *name; int ends_pass; } all[] = {
@@ -1111,6 +1159,8 @@ static void test_interrupted_wait(void) {
                 struct iw_leg g = { all[i].flag, all[i].name, all[i].ends_pass };
                 on_own_thread(iw_leg_run, &g, "iouring: a signal while the pass waits");
                 on_own_thread(iw_collect_leg_run, &g, "iouring: a pass under an io collect interval");
+                on_own_thread(st_ahead_leg_run, &g, "iouring: a pass after one that left a deadline standing, ahead");
+                on_own_thread(st_behind_leg_run, &g, "iouring: a pass after one that left a deadline standing, behind");
                 continue;
             }
 #endif

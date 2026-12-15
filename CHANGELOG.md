@@ -95,6 +95,38 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   blocking pass at once; in a build without assertions, a killed descriptor told without waiting): under kqueue the
   first three pin it and the kill leg holds the retry (a retry that waited after a kill went red there); the kqueue legs
   are required wherever kqueue is built in.
+- **A linux aio blocking pass waits for its deadline after a watcher was stopped, and tells a descriptor its submission
+  killed without waiting (qb Huly QB-1283).** Stopping or changing a watcher cancels its poll, and the cancelled poll's
+  event, of an older generation, ended the next blocking wait at once with nothing to tell; and the pass's changes are
+  submitted inside `linuxaio_poll`, after the wait was sized, so a descriptor refused there -- `io_submit`'s EBADF in a
+  build without assertions, or epoll's ENOSPC or ENOMEM in its EINVAL fallback, in every build -- was killed and then
+  waited for. `linuxaio_parse_events` and `linuxaio_get_events_from_ring` return how many events told something,
+  `linuxaio_get_events` waits again for the time left after a wake that told nothing, never more than the whole wait (an
+  interrupted wait still ends it), and `linuxaio_poll` cuts its wait when its submission killed a descriptor. The
+  cancelled poll's event is posted by a kernel worker after `io_cancel` returns, so a pass finds it in the ring as it
+  begins or is woken by it, as the scheduler has it; each order tells nothing. One pass still ends at once with nothing
+  told, as in libev: the one that regrows the ring (EAGAIN) -- or, when no new ring can be had, switches to epoll alone.
+  `test-linux-internals` makes each order -- each in a process of its own, whose watcher process leaves once its parent
+  is gone where a sandbox refuses it the parent's death signal, and every check whose loop may be an io_uring one
+  (`EVFLAG_AUTO` under `LIBEV_FLAGS`) on a thread of its own: io_uring's ring teardown queues task work on the threads
+  that used the ring, which interrupts the wait in progress when it arrives if the kernel does not restart it
+  (`io_getevents`, `epoll_wait`: EINTR), and an interrupted wait ends the pass, as on every backend that returns on
+  EINTR -- and sees it in the ring (a cancelled poll's event there as the pass begins; a poll of an older generation
+  completing while it sleeps) and holds the EINVAL fallback on a pseudo-terminal, served and refused (the cut), in every
+  Linux build that keeps linux aio (`<linux/aio_abi.h>`, `io_getevents` and epoll) and whose kernel offers it (4.19 or
+  later, `io_setup` granted a loop's fifteen events), where an order it cannot witness in five tries fails, as does a
+  linux aio loop that does not come up, asked twice (only a host with no pseudo-terminal or no `/proc/self`, or whose
+  aio quota was taken meanwhile, skips what needs them; whatever the host offers -- a timerfd, an inotify fd, linux aio
+  -- is asked of the kernel itself, never of the loop, and a loop running without one the host grants fails, unless
+  `LIBEV_FLAGS` declined it -- `EVFLAG_NOTIMERFD`, `EVFLAG_NOINOTIFY`, read as `ev.c` reads them -- or asks a backend
+  the host cannot give, which skips the groups that honour it); the test is built with `-Wall -Wextra` (unused
+  parameters aside) wherever the library is held to its strict warnings (`QB_EV_STRICT_WARNINGS`, GCC and Clang),
+  `loops` and the two internals builds share a CTest `RESOURCE_LOCK` on the kernel's aio quota, and the matrix builds
+  and runs the test as a host without `<linux/aio_abi.h>` would (that header an `#error`); `test-loops` the blocking
+  pass in whichever order the scheduler gives, the ready leg and, in a build without assertions, the kill leg, and now
+  the decision that an interrupted wait ends the pass: a signal while a pass waits ends it on epoll, poll, io_uring and
+  linux aio, and select and kqueue retry it, bounded, for the time left to the pass's deadline; every io_uring leg runs
+  on a thread of its own.
 - **An interrupted wait of select and kqueue waits for the time left, never the whole timeout again (qb Huly QB-1283).**
   Both retry a wait a signal interrupts -- bounded, 255 times -- and each retry re-armed the whole timeout: a handled
   signal of a shorter period than the timeout (a profiler's SIGPROF, an interval timer's SIGALRM) kept the wait from

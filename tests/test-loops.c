@@ -24,6 +24,7 @@
 #include <signal.h>
 
 #ifndef _WIN32
+# include <errno.h>
 # include <fcntl.h>
 # include <pthread.h>
 # include <sys/types.h>
@@ -1914,8 +1915,21 @@ static void test_real_fork(void) {
     /* Prove the loop worked pre-fork so the child result is meaningful. */
     ev_timer warm; ev_timer_init(&warm, stop_cb, 0.01, 0.0); ev_timer_start(l, &warm);
     ev_run(l, 0);
+    /* SIGCHLD at its default while the child runs: ignored (as a parent may leave it at exec), the child is reaped by
+       no one, waitpid() fails ECHILD and a status never read passed as 0 (qb Huly QB-1283, review 48 d8). It is
+       ignored here first, whatever this process was started with and whatever the cases before this one left -- the
+       default loop an earlier case destroys stops its child watcher, which puts SIGCHLD back to its default in the
+       full profile --, so that the default set next is what lets the status be read (review 49 d2); the disposition
+       found is put back after. */
+    struct sigaction chld, old_chld;
+    memset(&chld, 0, sizeof chld);
+    chld.sa_handler = SIG_IGN;
+    sigemptyset(&chld.sa_mask);
+    sigaction(SIGCHLD, &chld, &old_chld);
+    chld.sa_handler = SIG_DFL;
+    sigaction(SIGCHLD, &chld, NULL);
     pid_t pid = fork();
-    if (pid < 0) { SKIP("real fork + ev_loop_fork", "fork failed"); ev_loop_destroy(l); return; }
+    if (pid < 0) { sigaction(SIGCHLD, &old_chld, NULL); SKIP("real fork + ev_loop_fork", "fork failed"); ev_loop_destroy(l); return; }
     if (pid == 0) {
         ev_loop_fork(l); /* re-arm backend fds in the child */
         postfork_hit = 0;
@@ -1924,10 +1938,12 @@ static void test_real_fork(void) {
         ev_run(l, 0);
         _exit(postfork_hit == 1 ? 0 : 1);
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    OK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-       "after fork + ev_loop_fork, the child's loop still fires timers");
+    int   status = 0;
+    pid_t got;
+    do got = waitpid(pid, &status, 0); while (got < 0 && errno == EINTR);
+    sigaction(SIGCHLD, &old_chld, NULL);
+    OK(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+       "after fork + ev_loop_fork, the child's loop still fires timers (its status read)");
     ev_loop_destroy(l);
 }
 #else

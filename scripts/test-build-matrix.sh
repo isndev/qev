@@ -24,10 +24,16 @@ MODE="${1:-native}"
 SRC_RO="${SRC_RO:-/src}"
 [ "$MODE" = native ] && SRC_RO="${SRC_RO_NATIVE:-$PWD}"
 WORK="${WORK:-/work}"
-[ "$MODE" = native ] && WORK="$(mktemp -d)"
+[ "$MODE" = native ] && WORK="$(mktemp -d "${TMPDIR:-/tmp}/qev-matrix.XXXXXX")"
 
 PASS=0; FAIL=0; SKIP=0
-res(){ printf 'RESULT|%s|%s|%s\n' "$1" "$2" "${3:-}"; case "$2" in PASS)PASS=$((PASS+1));; FAIL)FAIL=$((FAIL+1));; SKIP)SKIP=$((SKIP+1));; esac; }
+res(){ printf 'RESULT|%s|%s|%s\n' "$1" "$2" "${3:-}"; case "$2" in PASS)PASS=$((PASS+1));; FAIL)FAIL=$((FAIL+1));; SKIP)SKIP=$((SKIP+1)); notrun "$1" - "cell skipped: ${3:-}";; esac; }
+# What the row did not run (Huly QB-1283). Every SKIP line a suite prints, every backend the host refuses and every
+# cell that reports SKIP is printed as a NOTRUN line and kept in notrun.log; the skip-list cell, last, holds them
+# against the row's list (QEV_ROW names the row: .github/ci/skips/<row>.txt), exactly and both ways
+# (scripts/skip-list.sh). A run with no row named prints them all and applies no list.
+notrun(){ printf 'NOTRUN|%s|%s|%s\n' "$1" "$2" "$3" | tee -a "$WORK/notrun.log"; }
+notrun_of(){ bash "$WORK/scripts/skip-list.sh" "$@" | tee -a "$WORK/notrun.log"; }
 # Why a cell failed, from its logs (the configure or install log first): their first compiler, linker, CMake or CTest
 # error lines, each with the line after it (a CMake error's message), else a word that they hold none and their last
 # lines -- a configure failure is named, never an empty message or "Configuring incomplete" alone; a link error by the
@@ -266,21 +272,24 @@ fi
 # two or three tries left no trace there.
 if [ "$REGISTERED" -ge 4 ] && [ -z "$UNREGISTERED" ] && [ -z "$PROBE_WRONG" ] && ctest --test-dir b-static --output-on-failure >b-static-ctest.log 2>&1; then
   EXECUTED=$(grep -cE '^[[:space:]]*[0-9]+/[0-9]+ Test' b-static-ctest.log || true)
-  SKIPPED=$(grep -c '\*\*\*Skipped' b-static-ctest.log || true)
+  notrun_of ctest cmake-full-suites b-static/Testing/Temporary/LastTest.log
+  SKIPPED=$(grep -c '^  SKIP  ' b-static/Testing/Temporary/LastTest.log 2>/dev/null || true)
   NOTES=$(grep -c '^  NOTE  ' b-static/Testing/Temporary/LastTest.log 2>/dev/null || true)
   NOTED=" notes=${NOTES:-0}"
   [ "${NOTES:-0}" -gt 0 ] && NOTED="$NOTED (the first: $(grep -m1 '^  NOTE  ' b-static/Testing/Temporary/LastTest.log | sed 's/^ *NOTE *//' | cut -c1-200))"
-  if [ "$EXECUTED" -ge 4 ] && [ "$SKIPPED" -eq 0 ]; then
+  if [ "$EXECUTED" -ge 4 ]; then
     res cmake-full-suites PASS "registered=$REGISTERED executed=$EXECUTED skipped=$SKIPPED$NOTED"
   else
     res cmake-full-suites FAIL "registered=$REGISTERED executed=$EXECUTED skipped=$SKIPPED$NOTED"
   fi
 elif [ -n "$UNREGISTERED" ]; then
+  [ -f b-static/Testing/Temporary/LastTest.log ] && notrun_of ctest cmake-full-suites b-static/Testing/Temporary/LastTest.log
   res cmake-full-suites FAIL "registered=$REGISTERED; not registered:$UNREGISTERED${PROBE_WRONG:+; and $PROBE_WRONG}"
 elif [ -n "$PROBE_WRONG" ] && [ "$REGISTERED" -ge 4 ]; then
   res cmake-full-suites FAIL "registered=$REGISTERED, wallclock and the two internals suites among them; $PROBE_WRONG"
 else
-  res cmake-full-suites FAIL "registered=$REGISTERED; $(why b-static-cfg.log b-static.log b-static-ctest.log)"
+  [ -f b-static/Testing/Temporary/LastTest.log ] && notrun_of ctest cmake-full-suites b-static/Testing/Temporary/LastTest.log
+  res cmake-full-suites FAIL "registered=$REGISTERED skipped=$(grep -c '^  SKIP  ' b-static/Testing/Temporary/LastTest.log 2>/dev/null || echo 0); $(why b-static-cfg.log b-static.log b-static-ctest.log)"
 fi
 
 # ---- cell: cmake shared ---------------------------------------------------
@@ -355,6 +364,7 @@ if cmake -S . -B b-san -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS="$SAN" >b-san-cf
   LEAK=0; [ "$(uname -s)" = Linux ] && LEAK=1   # detect_leaks unsupported on macOS ASan
   if ASAN_OPTIONS=detect_leaks=$LEAK UBSAN_OPTIONS=halt_on_error=1 ./smoke_san >san-run.log 2>&1 \
      && ASAN_OPTIONS=detect_leaks=$LEAK UBSAN_OPTIONS=halt_on_error=1 ./b-san/qev-test-cxx >san-cxx.log 2>&1; then
+    notrun_of suite asan-ubsan-smoke cxx san-cxx.log
     res asan-ubsan-smoke PASS "$(grep -m1 ticks san-run.log); $(grep '== cxx' san-cxx.log | tr -d '=' | sed 's/^ *//;s/ *$//')"
   else res asan-ubsan-smoke FAIL "sanitizer: $(grep -iE 'runtime error|ERROR|leak|FAIL' san-run.log san-cxx.log 2>/dev/null|head -1)"; fi
 else res asan-ubsan-smoke FAIL "build/link: $(why b-san-cfg.log b-san.log san-link.log)"; fi
@@ -365,7 +375,7 @@ if $CC backend.c -Ib-static/include -Ib-static b-static/libqev.a -lm -o backendt
   for be in 0x1:select 0x2:poll 0x4:epoll 0x8:kqueue 0x20:port 0x40:linuxaio 0x80:iouring; do
     code="${be%%:*}"; name="${be##*:}"
     out=$(./backendtest "$code" 2>&1); rc=$?
-    case $rc in 0) detail="$detail $name=MATCH";; 2) detail="$detail $name=unsup";; *) detail="$detail $name=$out"; ok=0;; esac
+    case $rc in 0) detail="$detail $name=MATCH";; 2) detail="$detail $name=unsup"; notrun per-backend-smoke - "backend $name refused by this host";; *) detail="$detail $name=$out"; ok=0;; esac
   done
   [ "$ok" = 1 ] && res per-backend-smoke PASS "$detail" || res per-backend-smoke FAIL "$detail"
 else res per-backend-smoke FAIL "link: $(why be-link.log)"; fi
@@ -386,7 +396,7 @@ else res cxx-qevpp-drive FAIL "$(why cxx-link.log cxx-run.log)"; fi
 cxx_suite() { # <cell> <compile log> <binary>
   local W; W=$(grep -c 'warning:' "$2")
   if [ "$W" != 0 ]; then res "$1" FAIL "$W warnings: $(grep -m1 'warning:' "$2")"
-  elif "./$3" >"$3.log" 2>&1; then res "$1" PASS "$(grep '== cxx' "$3.log" | tr -d '=' | sed 's/^ *//;s/ *$//')"
+  elif "./$3" >"$3.log" 2>&1; then notrun_of suite "$1" cxx "$3.log"; res "$1" PASS "$(grep '== cxx' "$3.log" | tr -d '=' | sed 's/^ *//;s/ *$//')"
   else res "$1" FAIL "$(grep -E 'FAIL|== cxx' "$3.log" | head -3 | tr '\n' ' ')"; fi
 }
 if $CXX -std=c++17 -Wall -Wextra tests/test-cxx.cpp -Ib-static/include b-static/libqev.a -lm -o cxx_suite_lib >cxx-suite-lib.log 2>&1; then
@@ -413,16 +423,20 @@ if cmake -S . -B b-optin -DCMAKE_BUILD_TYPE=Release -DQB_EV_USE_LINUXAIO=ON -DQB
   W=$(grep -ci 'warning:' b-optin.log)
   ./b-optin/qev-test-loops >b-optin-loops.log 2>&1; OPT_RC=$?
   AIO_RAN=$(grep -c 'PASS  linux aio' b-optin-loops.log || true)
-  OPT_NOTES=$(grep -c '^  NOTE  ' b-optin-loops.log || true)
+  ./b-optin/qev-test-wallclock >b-optin-wallclock.log 2>&1; WC_RC=$?
+  notrun_of suite opt-in-profile loops b-optin-loops.log
+  notrun_of suite opt-in-profile wallclock b-optin-wallclock.log
+  OPT_NOTES=$(cat b-optin-loops.log b-optin-wallclock.log | grep -c '^  NOTE  ' || true)
   EVC_LINKED=1; EVC_RC=0
   if $CC tests/test-event-compat.c -Ib-optin/include b-optin/libqev.a -lm -o event_compat >event-compat-link.log 2>&1; then
     ./event_compat >event-compat-run.log 2>&1; EVC_RC=$?
   else EVC_LINKED=0; fi
   LOOPS_SUM="$(grep '== loops' b-optin-loops.log | tr -d '=' | sed 's/^ *//;s/ *$//')"
-  detail="${LOOPS_SUM:-loops: no summary line}, notes=$OPT_NOTES, aio cases passed=$AIO_RAN; $(grep '== event-compat' event-compat-run.log 2>/dev/null | tr -d '=' | sed 's/^ *//;s/ *$//')"
+  WC_SUM="$(grep '== wallclock' b-optin-wallclock.log | tr -d '=' | sed 's/^ *//;s/ *$//')"
+  detail="${LOOPS_SUM:-loops: no summary line}, ${WC_SUM:-wallclock: no summary line}, notes=$OPT_NOTES, aio cases passed=$AIO_RAN; $(grep '== event-compat' event-compat-run.log 2>/dev/null | tr -d '=' | sed 's/^ *//;s/ *$//')"
   if [ "$W" != 0 ]; then res opt-in-profile FAIL "$W warnings: $(grep -i -m2 'warning:' b-optin.log | tr '\n' ' ')"
   elif [ "$EVC_LINKED" = 0 ]; then res opt-in-profile FAIL "test-event-compat did not link (test-loops exit=$OPT_RC, ${LOOPS_SUM:-loops: no summary line}): $(why event-compat-link.log)"
-  elif [ "$OPT_RC" -ne 0 ] || [ "$EVC_RC" -ne 0 ]; then res opt-in-profile FAIL "test-loops exit=$OPT_RC, event-compat exit=$EVC_RC; $detail $(grep -h -E 'FAIL|^\(libev\) ' b-optin-loops.log event-compat-run.log event-compat-link.log 2>/dev/null | head -8 | tr '\n' ' ')"
+  elif [ "$OPT_RC" -ne 0 ] || [ "$WC_RC" -ne 0 ] || [ "$EVC_RC" -ne 0 ]; then res opt-in-profile FAIL "test-loops exit=$OPT_RC, wallclock exit=$WC_RC, event-compat exit=$EVC_RC; $detail $(grep -h -E 'FAIL|^\(libev\) ' b-optin-loops.log b-optin-wallclock.log event-compat-run.log event-compat-link.log 2>/dev/null | head -8 | tr '\n' ' ')"
   elif [ "$(uname -s)" = Linux ] && [ "$AIO_RAN" -lt 2 ]; then res opt-in-profile FAIL "the linux aio cases did not run: $detail"
   else res opt-in-profile PASS "$detail"; fi
 else res opt-in-profile FAIL "build error: $(why b-optin-cfg.log b-optin.log)"; fi
@@ -447,6 +461,7 @@ elif [ "$(uname -s)" = Linux ]; then
      && cmake --build b-noaio -j --target qev-test-linux-internals >b-noaio.log 2>&1; then
     W=$(grep 'warning:' b-noaio.log | grep -c 'tests/test-linux-internals.c')
     ./b-noaio/qev-test-linux-internals >b-noaio-run.log 2>&1; NA_RC=$?
+    notrun_of suite no-aio-header-internals linux-internals b-noaio-run.log
     detail="$(grep '== linux-internals' b-noaio-run.log | tr -d '=' | sed 's/^ *//;s/ *$//')"
     if ! grep -q '^#define HAVE_LINUX_AIO_ABI_H 0$' b-noaio/include/qev/ev_config.h; then res no-aio-header-internals FAIL "the cache entry did not reach ev_config.h: $(grep HAVE_LINUX_AIO_ABI_H b-noaio/include/qev/ev_config.h)"
     elif [ "$W" != 0 ]; then res no-aio-header-internals FAIL "$W warnings in the test file: $(grep 'warning:' b-noaio.log | grep -m2 'tests/test-linux-internals.c' | tr '\n' ' ')"
@@ -478,7 +493,9 @@ for p in lib/libqev.a include/qev/ev.h include/qev/ev_config.h; do
 done
 cmp -s "$PFXQ/lib/libqb-ev.a" "$WORK/qb-ev-sentinel.a" || CLASH="$CLASH libqb-ev.a(overwritten-by-standalone)"
 cmp -s "$PFXQ/include/qb/ev/ev.h" "$WORK/qb-ev-sentinel.h" || CLASH="$CLASH qb/ev/ev.h(overwritten-by-standalone)"
-if [ -z "$CLASH" ]; then
+if [ ! -f b-static/libqev.a ]; then
+  res shared-prefix-install FAIL "no static archive to install: the cmake-static build made none (b-static/libqev.a)"
+elif [ -z "$CLASH" ]; then
   res shared-prefix-install PASS "libqev.a + include/qev/ coexist with qb's libqb-ev.a + include/qb/ev/"
 else res shared-prefix-install FAIL "path(s) collide:$CLASH"; fi
 
@@ -494,7 +511,9 @@ else res shared-prefix-install FAIL "path(s) collide:$CLASH"; fi
 # Every defined kind counts: text (T), data (D), other sections (S) AND bss (B). ev_default_loop_ptr,
 # the one exported variable, is zero-initialised and lives in .bss, so a [TDS] filter missed it and
 # printed one ev_* less than the archive exports -- and than Symbols.ev lists (Huly QB-1071).
-if command -v nm >/dev/null 2>&1 && [ -f b-static/libqev.a ]; then
+if [ ! -f b-static/libqev.a ]; then
+  res symbol-census FAIL "no static archive: the cmake-static build made none (b-static/libqev.a)"
+elif command -v nm >/dev/null 2>&1; then
   SYMS=$(nm -g b-static/libqev.a 2>/dev/null | grep -E ' [TDSB] ' | awk '{print $3}' | sed 's/^_//' | sort -u)
   NFN=$(nm -g b-static/libqev.a 2>/dev/null | grep -E ' T ' | awk '{print $3}' | sed 's/^_//' | sort -u | grep -c '^ev_' || true)
   NEV=$(printf '%s\n' "$SYMS" | grep -c '^ev_' || true)
@@ -508,7 +527,7 @@ if command -v nm >/dev/null 2>&1 && [ -f b-static/libqev.a ]; then
   elif [ "$NO"  -ne 0 ]; then res symbol-census FAIL "$NO symbol(s) outside ev_*: $(printf '%s' "$OTHER" | tr '\n' ' ' | cut -c1-120)"
   else res symbol-census PASS "$NEV ev_* ($NFN functions, $((NEV - NFN)) data), 0 qev_*, 0 unprefixed event_*"
   fi
-else res symbol-census SKIP "no nm, or no static archive"; fi
+else res symbol-census SKIP "no nm on this host"; fi
 
 # ---- cell: the reduced watcher profile, which qb builds --------------------
 # CONTRIBUTING tells a contributor touching anything gated on EV_*_ENABLE to "test both:
@@ -523,13 +542,14 @@ if cmake -S . -B b-reduced -DCMAKE_BUILD_TYPE=Release -DQB_EV_WATCHERS_FULL=OFF 
   else
     ./b-reduced/qev-test-watchers >b-reduced-watchers.log 2>&1
     RED_RC=$?
+    notrun_of suite reduced-profile watchers b-reduced-watchers.log
     RED=$(grep '== watchers' b-reduced-watchers.log || true)
     # The reduced profile skips five watcher families by design. Require the
     # eight runnable cases, no failures, and no unexpected extra skips.
     if [ "$RED_RC" -eq 0 ] && printf '%s\n' "$RED" | grep -Eq '^== watchers: ([89]|[1-9][0-9]+) run, 0 failed, [0-5] skipped ==$'; then
       res reduced-profile PASS "$(echo "$RED" | tr -d '=' | sed 's/^ *//;s/ *$//')"
     else
-      res reduced-profile FAIL "exit=$RED_RC ${RED:-no summary line}"
+      res reduced-profile FAIL "exit=$RED_RC ${RED:-no summary line} $(grep -m4 -E '^  FAIL  |^\(libev\) ' b-reduced-watchers.log | tr '\n' ' ')"
     fi
   fi
 else res reduced-profile FAIL "build error: $(why b-red-cfg.log b-red.log)"; fi
@@ -569,6 +589,22 @@ EOF
     res ev-wrap-preprocessor-failure FAIL "failed preprocessor replaced ev_wrap.h"
   fi
 else res ev-wrap-reproducible SKIP "no perl"; fi
+
+# ---- cell: what the row did not run, against the row's list ---------------
+# Each NOTRUN line above is a case, a backend or a cell this run did not run. A CI row names itself (QEV_ROW) and
+# holds an exact list of what it is known not to run (.github/ci/skips/<row>.txt): the cell fails on a line not on
+# the list and on a listed line that did not happen. A run that names no row prints them and applies no list.
+touch notrun.log
+NOTRUN_N=$(grep -c '^NOTRUN|' notrun.log || true)
+echo "== NOT RUN: $NOTRUN_N line(s) (NOTRUN|cell|suite|what), each printed above =="
+if [ -n "${QEV_ROW:-}" ]; then
+  SL=$(bash scripts/skip-list.sh compare "$QEV_ROW" notrun.log)
+  SL_DETAIL=${SL#RESULT|skip-list|*|}
+  case "$SL" in RESULT\|skip-list\|PASS\|*) res skip-list PASS "$SL_DETAIL";; *) res skip-list FAIL "$SL_DETAIL";; esac
+else
+  printf 'RESULT|skip-list|SKIP|no row named (QEV_ROW unset): %s not-run line(s) printed above, no list applied\n' "$NOTRUN_N"
+  SKIP=$((SKIP+1))
+fi
 
 echo "== SUMMARY mode=$MODE: PASS=$PASS FAIL=$FAIL SKIP=$SKIP =="
 if [ "${STRICT:-0}" = 1 ] && [ "$FAIL" -gt 0 ]; then exit 1; fi

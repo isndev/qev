@@ -159,6 +159,28 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   the decision that an interrupted wait ends the pass: a signal while a pass waits ends it on epoll, poll, io_uring and
   linux aio, and select and kqueue retry it, bounded, for the time left to the pass's deadline; every io_uring leg runs
   on a thread of its own.
+- **The build matrix names why a cell failed (qb Huly QB-1283).** Six cells tailed two logs with `tail -N`, which GNU
+  tail refuses for more than one file -- its error went to `/dev/null`, and the cell printed nothing -- and a failed
+  configure left others with an empty message or "Configuring incomplete" alone. Every cell that builds, the C++
+  wrapper's and the autotools run included, now prints the first compiler, linker or CMake error lines of its own logs
+  -- the configure or install log first, a link error by the symbol the linker names, each line with the one after it (a
+  CMake error's message), a failed suite by CTest's own list of the tests that failed, by the lines of its checks that
+  failed (`FAIL`, four per log at most) and by the loop's own fatal error line when it aborted -- or says its logs hold
+  none; the full-suites cell names `wallclock` as registered everywhere and, on a Linux host whose compiler takes
+  `<sys/timerfd.h>` -- the host asked, never the build's cache, which a configure that lost the header would agree with
+  --, `linux-internals` and `linux-internals-size`, which a count of the suites could not see go (the no-aio cell
+  skipped, named, on a host without it; a probe that fails where CMake found the header is the probe's own failure, and
+  both cells fail naming it); and the opt-in cell lists every check that failed, up to eight -- it and the no-aio cell
+  also say the exit status of each suite they ran, since one that aborts prints no `FAIL` line, and the loop's error
+  line. Shown on scratch copies: a configure error planted, each cmake cell names it; a function the library no longer
+  exports, each program that links it names the symbol; a compiler that takes no source from its standard input, both
+  cells name the probe; a loop made to abort inside `test-loops`, the full-suites and opt-in cells name the suite, its
+  abort and the loop's error line; `test-linux-internals` made to abort as it starts, the full-suites and no-aio cells
+  name its abort. A probe that is the one wrong is said as that, never under "not registered:" -- every suite may be
+  registered then --; a `test-event-compat` that does not link is named by the symbol the linker names (it was an exit
+  status and nothing more); and the full-suites and opt-in cells count the suites' `NOTE` lines -- a signal leg's try
+  that witnessed nothing and was made again -- and the first is quoted: a RESULT line is all a CI job log shows of a
+  cell, and a leg that needed two or three tries left no trace there.
 - **An interrupted wait of select and kqueue waits for the time left, never the whole timeout again (qb Huly QB-1283).**
   Both retry a wait a signal interrupts -- bounded, 255 times -- and each retry re-armed the whole timeout: a handled
   signal of a shorter period than the timeout (a profiler's SIGPROF, an interval timer's SIGALRM) kept the wait from

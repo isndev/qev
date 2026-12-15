@@ -7,34 +7,34 @@
  * Built without a monotonic clock (EV_USE_MONOTONIC 0, as an embedder may build it), the loop's clock is the wall clock
  * (ev_time(): gettimeofday() with EV_USE_REALTIME 0), and the wall clock can step back. select and kqueue make a wait a
  * signal interrupted again, for the time left to the deadline the wait was sized against -- and never for more than the
- * whole wait: a wall clock stepped back under it lengthened that wait by the step, without bound (qb Huly QB-1283,
- * review 48 m1). And the step is absorbed, once per step: the deadline moves to the whole wait from the retry that saw
+ * whole wait: a wall clock stepped back under it lengthened that wait by the step, without bound (qb Huly QB-1283).
+ * And the step is absorbed, once per step: the deadline moves to the whole wait from the retry that saw
  * it, so that the PASS ends at most one whole wait past that retry under signals that keep interrupting it -- the
- * deadline left where it was, every retry was the whole wait again until the stepped clock caught up (review 49 d1,
- * review 50 d3). ev.c is compiled into this test -- it links no qev -- with its gettimeofday() routed to a double whose
+ * deadline left where it was, every retry was the whole wait again until the stepped clock caught up.
+ * ev.c is compiled into this test -- it links no qev -- with its gettimeofday() routed to a double whose
  * offset a SIGALRM handler steps five seconds back while the pass waits; the pass is timed on CLOCK_MONOTONIC, read
  * here, never through the loop. A second leg steps the clock back in an io collect interval's SLEEP: ev_run sizes the
- * wait that follows from the clock, and never for more than the wait it planned (review 50 d2). The same double puts
+ * wait that follows from the clock, and never for more than the wait it planned. The same double puts
  * the wall clock BEFORE THE EPOCH for a third leg: the deadline of a wait is then 0 or less, and it is a deadline all
- * the same -- read as "no deadline", it made every retry the whole timeout again (review 50 d10).
+ * the same -- read as "no deadline", it made every retry the whole timeout again.
  * Two more legs, no step in them, hold what ev_run hands time_update() around that sleep: the block the pass may have
  * taken, which is all a loop without a monotonic clock has to tell a pass that took long from a clock that jumped --
- * and it moves every timer by a jump. A sleep that overran the whole planned block by more than a second (review 51
- * d1), and a sleep not taken, the pass beginning more than a second past the interval (review 51 d2).
+ * and it moves every timer by a jump. A sleep that overran the whole planned block by more than a second,
+ * and a sleep not taken, the pass beginning more than a second past the interval.
  * On Linux, io_uring: its wait ends at poll(2)'s timeout in this build (the deadline timerfd runs on the monotonic
  * clock, and is not armed). A poll that slept its timeout out ends the wait, the wall clock stepped back by another
- * thread meanwhile or not -- select, epoll and linux aio are that leg's controls (review 53 m3) --, and a wait made
- * again after completions that change nothing is never more than the whole wait (review 52 m2).
+ * thread meanwhile or not -- select, epoll and linux aio are that leg's controls --, and a wait made
+ * again after completions that change nothing is never more than the whole wait.
  *
  * Registered by CMake on every host but Windows. A build ev.c leaves select out of (EV_USE_SELECT 0: a host without
  * select(), Android) skips select's legs, named; one with neither select nor kqueue has no backend that makes an
- * interrupted wait again, and says so (review 49 d8) -- io_uring's leg runs there all the same. A build that has one
- * and ran no leg of it says that too, by a FAIL line (review 50 d7).
+ * interrupted wait again, and says so -- io_uring's leg runs there all the same. A build that has one
+ * and ran no leg of it says that too, by a FAIL line.
  */
 #ifndef _WIN32
 
 /* as ev.c defines it, and as it says, before any system header: the select() this test's ev.c calls is then the one the
-   library's calls (review 49 d7) */
+   library's calls */
 #ifdef __APPLE__
 #define _DARWIN_UNLIMITED_SELECT 1
 #endif
@@ -154,18 +154,18 @@ wc_timer_cb(struct ev_loop *l, ev_timer *w, int r) {
    it afterwards -- 0.4 s from the first signal, bounded at 1 s for a host's timer slack (the CI's macOS select overran
    one wait by 64 ms). The time left on the stepped clock would be ~5.37 s -- one wait of that with no ceiling on it;
    with the ceiling alone, the whole wait made again at each of the ~180 signals the stepped clock takes to catch up
-   (review 49 d1) -- either way a pass of ~5.4 s.
+   -- either way a pass of ~5.4 s.
    It is timed from where the first signal landed: a host may deliver a timer signal late (the CI's macOS runner
-   delivered this 30 ms one at ~0.095 s, round 49). A try witnesses only when that signal landed inside the first wait:
+   delivered this 30 ms one at ~0.095 s). A try witnesses only when that signal landed inside the first wait:
    at or after the try's first release -- the loop's release callback runs before the backend's blocking calls; a
    signal that landed between the arming and the wait stepped the clock before any wait was sized against it, and
-   interrupted none (review 49 d6) -- and before 0.39 s. That first signal is the step and the retry that sees it at
-   once, so "one whole wait past the retry that saw the step" is measured from it (review 50 d3). A try that did not
+   interrupted none -- and before 0.39 s. That first signal is the step and the retry that sees it at
+   once, so "one whole wait past the retry that saw the step" is measured from it. A try that did not
    witness is made again, three tries at most, none witnessing a failure. SIGALRM is unblocked for the leg's own window,
-   its handler installed first, and the mask put back: a harness may start this test with it blocked (review 49 d5; the
+   its handler installed first, and the mask put back: a harness may start this test with it blocked (the
    test is one thread). The timer is not asserted: the loop moves its timers by the step it sees, the time the wait
    took included (it cannot tell them apart), so this one is due 0.4 s after the pass.
-   `in_sleep` (review 50 d2): the same under an io collect interval of 0.15 s, the first signal landing in its SLEEP,
+   `in_sleep`: the same under an io collect interval of 0.15 s, the first signal landing in its SLEEP,
    which it cuts short. ev_run sizes the wait that follows from the clock -- the planned end minus now --, and the
    stepped clock leaves ~5.37 s of a 0.4 s wait: never more than the planned wait is waited, so the pass ends one
    planned wait past the step; with a floor alone on that subtraction it waited the step out. A try witnesses when the
@@ -265,7 +265,7 @@ stepped_back_on(unsigned int flag, const char *backend, int in_sleep) {
     wc_stepped = 0;
 }
 
-/* The wall clock BEFORE THE EPOCH (review 50 d10): the double reads a hundred seconds before it for the whole life of
+/* The wall clock BEFORE THE EPOCH: the double reads a hundred seconds before it for the whole life of
    this leg's loop, so the deadline of its wait -- the loop's time plus the wait -- is under 0. It is a deadline all the
    same: SIGALRM every 30 ms from 0.26 s into a 0.4 s wait, each retry waits the time left and the pass ends at its
    timer, which fires (no step here: the loop moves no timer). `deadline > 0.` was select's and kqueue's test for "this
@@ -361,7 +361,7 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
     wc_shift = 0;
 }
 
-/* A sleep that overran (review 51 d1). Under an io collect interval of 0.15 s, a 2 s timer: ev_run plans its block --
+/* A sleep that overran. Under an io collect interval of 0.15 s, a 2 s timer: ev_run plans its block --
    MAX_BLOCKTIME, 0.743 s, the timer being further --, sleeps the interval first, then waits what the clock leaves of
    the plan. One signal 10 ms into the sleep, whose handler returns at 1.4 s: nothing is left to wait, the pass ends
    there, and what it hands time_update() is the PLANNED block, 0.743 s, whatever the sleep and the wait each took --
@@ -372,7 +372,7 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
    landed after the sleep interrupted a wait, and one that landed before the pass read its clock (a host that stalled
    10 ms there) left the pass a wait to make -- and the pass ended before 1.7 s: past the planned block and
    MIN_TIMEJUMP, 1.743 s, a correct loop reads a jump, and a host that stalled 0.35 s between the handler's return and
-   the loop's look at its clock gets there (review 52 d5). Three tries at most, none witnessing a failure. */
+   the loop's look at its clock gets there. Three tries at most, none witnessing a failure. */
 static void
 overrun_sleep_on(unsigned int flag, const char *backend) {
     char             name[400], last[112] = "";
@@ -470,7 +470,7 @@ overrun_sleep_on(unsigned int flag, const char *backend) {
     ev_loop_destroy(l);
 }
 
-/* A sleep not taken (review 51 d2). Under an io collect interval of 0.15 s, a 2 s timer, and 1.3 s spent between the
+/* A sleep not taken. Under an io collect interval of 0.15 s, a 2 s timer, and 1.3 s spent between the
    loop's last look at the clock and the pass: the interval is long past, the pass takes no sleep and waits the 0.7 s
    left to its timer, which fires. The sleep not taken was left as computed, 0.15 s less the 1.3 s: under 0, and added
    to the wait it made the block time_update() got 0.45 s UNDER 0 -- the 0.7 s the wait took read as a clock that
@@ -538,7 +538,7 @@ sleep_not_taken_on(unsigned int flag, const char *backend) {
    the loop's time here is the wall clock, so it is not armed. A poll that slept its timeout out ends the wait, as the
    timeouts of select's, epoll's and linux aio's waits end theirs -- the leg's controls --, and the pass ends at 0.4 s.
    Made again after that poll, for what the stepped clock seemed to leave, the wait was a whole wait more, the pass
-   0.8 s (review 53 m3); with no ceiling on it, the step more, 5.4 s (review 52 m2). A try witnesses when the step
+   0.8 s; with no ceiling on it, the step more, 5.4 s. A try witnesses when the step
    landed inside the first wait -- after the try's first release, before 0.39 s --, three tries at most. io_uring's leg
    runs on a thread of its own, as test-loops runs every io_uring leg: a ring's teardown queues work on each thread that
    used it, and that work interrupts the thread's next waits. */
@@ -626,7 +626,7 @@ stepped_back_by_a_thread_on(unsigned int flag, const char *backend) {
 }
 
 #if EV_USE_IOURING
-/* io_uring, the wait made again (review 52 m2): completions that change nothing -- a stopped watcher's POLL_REMOVE and
+/* io_uring, the wait made again: completions that change nothing -- a stopped watcher's POLL_REMOVE and
    the poll it cancelled, posted as the remove is submitted -- leave the wait to be made again for the time left to the
    pass's deadline, never more than the whole wait. The wall clock stepped five seconds back as the pass submits that
    remove, at the pass's first release, from the loop's own thread: the stepped clock leaves ~5.4 s of a 0.4 s wait,
@@ -763,7 +763,7 @@ main(void) {
         sleep_not_taken_on(EVBACKEND_KQUEUE, "kqueue");
     }
 #ifdef __linux__
-    /* the controls of io_uring's stepped leg: their own timeout ends their wait (review 53 m3) */
+    /* the controls of io_uring's stepped leg: their own timeout ends their wait */
 #if EV_USE_SELECT
     if (have & EVBACKEND_SELECT)
         stepped_back_by_a_thread_on(EVBACKEND_SELECT, "select");
@@ -786,7 +786,7 @@ main(void) {
 #endif
 #if EV_USE_SELECT || EV_USE_KQUEUE
     /* the floor, said: this build has a backend to check, and a run in which no leg of it ran -- each one skipped, its
-       loop refused -- measured nothing. It exited 1 on "0 run, 0 failed" and not a line more (review 50 d7). */
+       loop refused -- measured nothing. It exited 1 on "0 run, 0 failed" and not a line more. */
     if (!checks)
         OK(0, "select or kqueue is compiled into this build, and no leg of either ran: every loop asked for was refused");
 #endif

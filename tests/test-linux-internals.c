@@ -27,10 +27,10 @@
  * and its EINVAL fallback on a pseudo-terminal is served, refused,
  * and asked for again when the refused watcher is started again (Huly QB-1283), its embedded epoll set's poll
  * completed for a terminal whose watcher was stopped ends no blocking pass, and is submitted again before the wait
- * goes on (review 53 d4); epoll_wait is renamed for that leg too. That answer is the set's own: a pipe's completion
+ * goes on; epoll_wait is renamed for that leg too. That answer is the set's own: a pipe's completion
  * beside it, in the ring or in the same wait, and a set whose watcher was left pending into the pass end the pass at
- * once (review 54 m1). A watcher started on epoll while the wait runs is
- * added by the next pass's reify (review 53 d8). ev.c's raw syscall
+ * once. A watcher started on epoll while the wait runs is
+ * added by the next pass's reify. ev.c's raw syscall
  * wrappers are called through the kernel with four and six arguments (Huly QB-1283).
  *
  * Registered by CMake only on Linux with <sys/timerfd.h>.
@@ -59,8 +59,8 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 static int ctl_refuse_fd = -1, ctl_watched_fd = -1, ctl_calls;
-static int ctl_last_op = -1, ctl_last_rc; /* the last call on ctl_watched_fd, a removal included (review 53 d8) */
-static int ctl_refuse_del_fd = -1;        /* its next removal refused, once: the set keeps it (review 53 d4) */
+static int ctl_last_op = -1, ctl_last_rc; /* the last call on ctl_watched_fd, a removal included */
+static int ctl_refuse_del_fd = -1;        /* its next removal refused, once: the set keeps it */
 static int
 qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
     int rc;
@@ -83,7 +83,7 @@ qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
     return rc;
 }
 #define epoll_ctl qev_test_epoll_ctl
-/* and epoll_wait, for linux aio's embedded set (review 53 d4): armed, the first wait that finds nothing writes a line
+/* and epoll_wait, for linux aio's embedded set: armed, the first wait that finds nothing writes a line
    to ew_write_fd -- a pseudo-terminal's master, its slave watched in that set -- as it returns */
 static int ew_write_fd = -1;
 static int
@@ -333,7 +333,7 @@ static int  mk_file(char *path) {
     ok = write(fd, "a", 1) == 1;
     close(fd);
     if (!ok)
-        unlink(path); /* made here, and failed: removed here (review 46 d8) */
+        unlink(path); /* made here, and failed: removed here */
     return ok ? 0 : -1;
 }
 static void append(const char *path) {
@@ -443,7 +443,7 @@ static struct infy_result infy_lifecycle(void) {
     return res;
 }
 
-/* a loop on exactly this backend, whatever LIBEV_FLAGS says (review 40 d9), or 0 */
+/* a loop on exactly this backend, whatever LIBEV_FLAGS says, or 0 */
 static struct ev_loop *loop_on(unsigned int backend) {
     struct ev_loop *l = ev_loop_new(backend | EVFLAG_NOENV);
     if (l && ev_backend(l) != backend) {
@@ -510,7 +510,7 @@ static int aio_own_fd(unsigned *count, int *polls_far, int *piped) {
 
 /* A descriptor epoll_ctl refuses while a pass reifies -- ENOSPC, on a descriptor that is open, in every build -- is
    killed there, its watcher stopped and told EV_ERROR: that pass has something to invoke and does not then wait its
-   timeout (Huly QB-1283, review 36 m1: it slept until the 0.5 s timer before telling it). Returns 1 when the kill was
+   timeout (Huly QB-1283: it slept until the 0.5 s timer before telling it). Returns 1 when the kill was
    told, 0 when it was not, -1 with no epoll loop or no pipe; *took is the pass's length. */
 static int  rk_told, rk_events;
 static void rk_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; ++rk_told; rk_events |= r; }
@@ -545,7 +545,7 @@ static int reify_kill_wait(double *took) {
 }
 
 /* Linux aio's QB-1283 checks reach into the loop's aio state, which exists only where ev.c keeps the backend: with
-   <linux/aio_abi.h>, io_getevents and epoll (review 40 m1: a build without them stopped here). */
+   <linux/aio_abi.h>, io_getevents and epoll (a build without them stopped here). */
 #if EV_USE_LINUXAIO
 /* the head and tail of a linux aio loop's completion ring, as the kernel leaves them */
 static void aio_ring_ends(struct ev_loop *l, unsigned *head, unsigned *tail) {
@@ -558,7 +558,7 @@ static int  lb_fired;
 static void lb_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; (void) r; }
 static void lb_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; ++lb_fired; }
 
-/* Linux aio, order A (review 38 m1, review 39 m1): a stopped watcher's cancel is made (its pass reifies the stop and
+/* Linux aio, order A: a stopped watcher's cancel is made (its pass reifies the stop and
    does not poll), and the event a kernel worker posts for it is waited for IN THE RING -- seen there, white-box --
    before the blocking pass begins. That pass finds it as it starts; it tells nothing: the pass must still wait its
    100 ms timer (Huly QB-1283: it ended at once). Returns -1 with no linux aio loop or no pipe, 0 when the event never
@@ -607,7 +607,7 @@ static int linuxaio_stale_in_ring(double *took) {
 
 /* the state letter of the process whose /proc/<pid>/stat `fd` was opened on ('S': asleep in a wait), or 0 -- read
    through a descriptor the parent opened before its fork, so the child reads the parent whatever pid namespace /proc
-   was mounted for (review 42 d5) */
+   was mounted for */
 static char state_of(int fd) {
     char    buf[512], *close_paren;
     ssize_t got = pread(fd, buf, sizeof buf - 1, 0);
@@ -618,7 +618,7 @@ static char state_of(int fd) {
     return close_paren && close_paren[1] == ' ' ? close_paren[2] : 0;
 }
 
-/* Linux aio, order B (review 38 m1, review 39 m2): a poll armed by one pass and then made of an older generation -- as
+/* Linux aio, order B: a poll armed by one pass and then made of an older generation -- as
    a stopped or changed watcher's poll is -- completes WHILE the next blocking pass sleeps: a child waits until this
    process is asleep in the pass (its /proc state 'S'), then writes the pipe, then waits to be killed after the pass
    (its exit is no signal in the pass). The ring is empty when the pass begins and the event is consumed in it. Its
@@ -627,9 +627,9 @@ static char state_of(int fd) {
    missing pseudo-terminal is), -2 when it is there but this process's state cannot be read from it (the child could
    not see it asleep), -1 with no linux aio loop, no pipe or no fork, 0 when the ring was not empty as the pass began or
    the event was not consumed in it (no witness this try), 1 otherwise.
-   `collect` (review 50 d1): the same under an io collect interval of 0.15 s -- ev_run sleeps it before the wait, the
+   `collect`: the same under an io collect interval of 0.15 s -- ev_run sleeps it before the wait, the
    loop's time left where it was, and the re-wait after the wake is for the time left to a deadline that is the clock
-   read as the wait begins, plus the wait (wait_deadline(), since round 50 -- which no test held on this backend). The
+   read as the wait begins, plus the wait (wait_deadline() -- which no other test holds on this backend). The
    loop's time plus the wait lies the sleep's length before the wait's end: with that for a deadline the re-wait finds
    none left, and the pass ends at the wake, its timer unfired. The sleep is an 'S' state too, so the child is first
    told that the WAIT began -- the loop's release callback writes it a byte right before io_getevents --, then sees the
@@ -689,8 +689,8 @@ static int linuxaio_stale_wake_on(double *took, int collect) {
            (it would keep its reader from the EOF of a death in the pass), and this child gone with its parent -- killed
            with it where the kernel takes PR_SET_PDEATHSIG, and leaving once it is gone where a sandbox refuses that:
            asked at every step of both its waits -- a parent that died before it was seen asleep left this child
-           reading a dead process's state for the four seconds of the first (review 46 m1, review 47 d7, review 48 d7,
-           review 49 d3) */
+           reading a dead process's state for the four seconds of the first
+           wait */
         if (g_isolated_fd >= 0)
             close(g_isolated_fd);
         (void) prctl(PR_SET_PDEATHSIG, SIGKILL); /* best effort: a sandbox may refuse it */
@@ -777,7 +777,7 @@ static int open_pty(int *master, int *slave) {
     return 0;
 }
 
-/* Linux aio, the EINVAL fallback (review 38 m2, review 39 m3, review 40 m3 and d3): a pseudo-terminal's poll registers
+/* Linux aio, the EINVAL fallback: a pseudo-terminal's poll registers
    two wait queues, which linux aio refuses (EINVAL) while the terminal is not ready -- this one never is --, and the
    backend hands the descriptor to its epoll (aio_reqprio -1). Served: a line written to the master reaches the watcher
    through that epoll in one pass. Refused (epoll_ctl answering ENOSPC): killed inside the poll, after the wait was
@@ -849,7 +849,7 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
     return 1;
 }
 
-/* Linux aio, the embedded epoll set's poll (review 53 d4): a pseudo-terminal aio refuses is watched in the set, and the
+/* Linux aio, the embedded epoll set's poll: a pseudo-terminal aio refuses is watched in the set, and the
    set through its own descriptor's poll. Its watcher is told a line, the line is read, and a non-blocking pass submits
    the set's poll again, the terminal not ready. Three modes.
    ES_AT_START: a second line makes the terminal ready, the set's poll completes -- seen in the ring, white-box --, and
@@ -967,7 +967,7 @@ static int linuxaio_epoll_set_stale(int mode, double *took) {
     return r;
 }
 
-/* Linux aio, the two terms linuxaio_epoll_tells() rests on (review 54 m1). It clears the set's watcher, drains the set,
+/* Linux aio, the two terms linuxaio_epoll_tells() rests on. It clears the set's watcher, drains the set,
    and when that drain feeds nothing it submits the set's poll again and the pass waits on: right only when the one
    completion that told IS the set's poll -- exactly one told (`told == 1` as the pass begins, `got == 1` in the wait),
    and the set's watcher was not pending before this parse (`epoll_check`). Three modes, each a blocking pass with a 1 s
@@ -1020,7 +1020,7 @@ static void ec_on_release(struct ev_loop *l) {
         ec_wait_said = read(ec_wait_slave, line, sizeof line) > 0 ? 1 : -5;
     ec_wait_master = -1;
     /* the witness is made inside the pass, as its wait begins: what that took is the host's (a terminal's line
-       delivered late, a sanitizer), never the pass's -- taken out of the pass's time by the leg (review 55 d6); and one
+       delivered late, a sanitizer), never the pass's -- taken out of the pass's time by the leg; and one
        that took half the 1 s timer's or more is no witness, made again: the timer would be judged against a wait that
        no longer bounds it */
     ec_wait_spent = ev_time() - began;
@@ -1101,7 +1101,7 @@ static int linuxaio_epoll_set_count(int mode, double *took) {
         ev_now_update(l);
         ev_timer_init(&t, lb_timer_cb, 1., 0.); ev_timer_start(l, &t);
         ev_run(l, EVRUN_ONCE);
-        *took = ev_time() - began - (mode == EC_WAIT ? ec_wait_spent : 0.); /* the pass alone (review 55 d6) */
+        *took = ev_time() - began - (mode == EC_WAIT ? ec_wait_spent : 0.); /* the pass alone */
         ev_set_loop_release_cb(l, 0, 0);
         if (mode == EC_WAIT && ec_wait_said != 1)
             r = ec_wait_said == -6 ? -5 : ec_wait_said; /* the callback never ran, or could not make its witness */
@@ -1126,7 +1126,7 @@ static int linuxaio_epoll_set_count(int mode, double *took) {
 #endif
 
 /* epoll, a watcher started while the wait runs -- as another thread starts one under EV_RELEASE_CB; here from the
-   loop's release callback (review 53 d8). The pipe it watches holds a byte, and a watcher stopped on it before left it
+   loop's release callback. The pipe it watches holds a byte, and a watcher stopped on it before left it
    in the kernel's set, its removal deferred: its stale event comes with the descriptor's old mask, empty -- the start
    is the next reify's to make --, and the backend answers it with the removal, the kernel's mask left empty, and waits
    on, to its 0.1 s timer (upstream's pass ended at that event, by accident). The next pass's reify then ADDs the
@@ -1193,7 +1193,7 @@ static int started_while_waiting(double *took, int *emask, int *removed, int *ad
 }
 
 /* The host probes ask the kernel directly, never through the loop's own calls -- a defect there would make probe and
-   loop agree, and read as the host's (review 42 d3, d6). */
+   loop agree, and read as the host's. */
 
 #if EV_USE_LINUXAIO
 /* the running kernel's version from uname(2), major << 16 | minor << 8 (as ev_linux_version spells it), or 0 */
@@ -1208,7 +1208,7 @@ static unsigned kernel_version(void) {
 
 /* whether this build keeps linux aio and the kernel offers it to a loop -- 4.19 or later (its poll, and epoll within
    it) and an io_setup granted for the fifteen events a new loop asks (linuxaio_nr_events at its first iteration) --:
-   there a linux aio loop must come up (review 41 d5, review 42 m1: one event asked, a loop refused its fifteen read
+   there a linux aio loop must come up (one event asked, a loop refused its fifteen read
    as a defect) */
 static int aio_offered(void) {
 #if EV_USE_LINUXAIO
@@ -1223,9 +1223,9 @@ static int aio_offered(void) {
 }
 
 /* The timerfd and inotify groups make their loops with ev_loop_new(EVFLAG_AUTO), which honours LIBEV_FLAGS -- the
-   variation the proof's runs use. What the environment asks of those loops is read here as ev.c reads it, never from a
-   loop, whose defect would then read as the user's choice (review 43 m1, review 44 m1): EVFLAG_NOTIMERFD and
-   EVFLAG_NOINOTIFY decline the fd, named; a backend this host cannot give makes no loop at all (review 44 m2: the
+   variation a run of the suite may use. What the environment asks of those loops is read here as ev.c reads it, never from a
+   loop, whose defect would then read as the user's choice: EVFLAG_NOTIMERFD and
+   EVFLAG_NOINOTIFY decline the fd, named; a backend this host cannot give makes no loop at all (the
    groups crashed on the NULL loop). */
 static unsigned env_flags(void) {
     const char *s = enable_secure() ? 0 : getenv("LIBEV_FLAGS");
@@ -1302,12 +1302,12 @@ static int linuxaio_epoll_set_count(int mode, double *took) {
 
 /* io_uring's ring teardown queues task work on every thread that used the ring, and it interrupts the wait that thread
    is in when it arrives, 10 to 50 ms later, if the kernel does not restart it: io_getevents and epoll_wait return
-   EINTR, and the pass of every backend that returns on EINTR ends there, as libev's does (round 45: 17 short passes
+   EINTR, and the pass of every backend that returns on EINTR ends there, as libev's does (measured: 17 short passes
    of order A in 300 runs under LIBEV_FLAGS=128, each with one EINTR; none in 300 without). So by construction the
    MAIN thread never uses a ring: every check that may make one -- a loop made with EVFLAG_AUTO, an io_uring loop under
-   LIBEV_FLAGS=128 -- runs on a thread of its own, joined before the next check (review 46 d10). A wait that helper
+   LIBEV_FLAGS=128 -- runs on a thread of its own, joined before the next check. A wait that helper
    asserts after its rings -- the timerfd group's blocking pass -- is then an io_uring loop's, whose wait is poll(2),
-   which the kernel restarts (review 47 d1). Should the thread not be made, the checks run here, said. */
+   which the kernel restarts. Should the thread not be made, the checks run here, said. */
 struct on_own_thread_call {
     void (*fn)(void *);
     void *arg;
@@ -1333,9 +1333,9 @@ static void on_own_thread(void (*fn)(void *), void *arg, const char *what) {
    returned, the pass's length and whether its timer fired, then leaves by exit() -- its sanitizers' checks and its
    coverage run --, and the status it leaves with is read: -6 when it ended without saying (it died, or could not
    write), -8 when it said, then did not end cleanly (g_isolated_status), -7 when no pipe or no process could be made
-   (review 46 m1, d1, d2). SIGCHLD is put to its default while the child runs, so that its status can be read even
+   for it. SIGCHLD is put to its default while the child runs, so that its status can be read even
    where it was ignored at exec (its children then reaped by the kernel), and the read is made again when a signal
-   interrupts it (review 47 d8). */
+   interrupts it. */
 struct isolated_pass {
     int    r, fired;
     double took;
@@ -1393,7 +1393,7 @@ static const char *isolated_ending(char *buf, size_t n) {
     return buf;
 }
 
-/* Order B's verdict, for its plain leg and for the one under an io collect interval (review 50 d1): the check in a
+/* Order B's verdict, for its plain leg and for the one under an io collect interval: the check in a
    process of its own, five tries for a witness, its loop asked again when refused once while the kernel offers linux
    aio; a host property skips it by name, anything else that keeps the witness from being made fails. `held` is what
    the pass must do; `expected` counts the check unless the host skips it. */
@@ -1441,18 +1441,18 @@ static void order_b_verdict(int (*check)(double *), const char *leg, const char 
    given: ev_syscall4 declared three (r10, the fourth, never loaded) and the asm never named r9, the sixth, as an input.
    No caller used either; the first would have handed the kernel what the register held (Huly QB-1283, found reading
    them). Each is called through the kernel twice, so that a register left holding whatever it held cannot pass by
-   luck (review 46 m4): ev_syscall4 registers a pipe with epoll_ctl -- read back through libc's epoll_wait with the
+   luck: ev_syscall4 registers a pipe with epoll_ctl -- read back through libc's epoll_wait with the
    data its event names -- and is refused EFAULT for an event at an unmapped address; ev_syscall6 waits with
-   epoll_pwait and a signal mask -- the kernel's sigset size, probed through libc's syscall() (review 46 d5): one
+   epoll_pwait and a signal mask -- the kernel's sigset size, probed through libc's syscall(): one
    event, its data -- and is refused EINVAL for one octet more. Which half holds which register, the wrapper a function
-   of its own (round 46d): r10 is no argument register, and a throwaway syscall() before each call leaves in it the
+   of its own: r10 is no argument register, and a throwaway syscall() before each call leaves in it the
    address of a VALID event of other data -- unloaded, four's first half reads that data back and its second is not
-   refused EFAULT (review 48 d5); r8 and r9 hold the function's own fifth and sixth arguments when unloaded -- r9 the
-   mask's address, refused as a size by six's first half (E510); r8 the timeout, 0, a mask the kernel takes with any
-   size: six's second half is not refused (E518). The asm block is compiled only where ev.c favours size (EV_FEATURES
+   refused EFAULT; r8 and r9 hold the function's own fifth and sixth arguments when unloaded -- r9 the
+   mask's address, refused as a size by six's first half; r8 the timeout, 0, a mask the kernel takes with any
+   size: six's second half is not refused. The asm block is compiled only where ev.c favours size (EV_FEATURES
    without its code bit): the build linux-internals-size makes. Returns -1 with no epoll set or no pipe; *six is -2 when
    the kernel -- or a filter -- refuses every signal-mask size this check knows (a host property: that check skipped,
-   named, four run all the same -- review 47 d7, review 48 d6). */
+   named, four run all the same). */
 #if EV_NEED_SYSCALL
 static size_t kernel_sigset_size(int ep) {
     uint64_t           mask[2] = {0, 0};
@@ -1522,8 +1522,8 @@ out:
 }
 #endif
 
-/* a fallback leg, its loop asked once more where the kernel still offers linux aio, the second ask said (review 43 d1,
-   review 44 d3 and d4) */
+/* a fallback leg, its loop asked once more where the kernel still offers linux aio, the second ask said
+   in a NOTE line */
 static int fallback_leg(int refuse, int restart, double *took, int *handed, const char *leg) {
     int r = linuxaio_fallback(refuse, restart, took, handed);
     if (r == -1 && aio_offered()) {
@@ -1533,7 +1533,7 @@ static int fallback_leg(int refuse, int restart, double *took, int *handed, cons
     return r;
 }
 
-/* epoll, a killed watcher started again (review 39 m4): its EV_ERROR callback starts it again with ev_io_start alone --
+/* epoll, a killed watcher started again: its EV_ERROR callback starts it again with ev_io_start alone --
    the same descriptor, the same events. The backend must be asked again at the next pass: still refused (ENOSPC), the
    watcher is killed and told again in that pass; no longer refused, it is watched, and a byte on the pipe reaches it.
    Until fd_kill asked for it the reify saw nothing that changed, and the watcher stayed active and silent for good.
@@ -1755,7 +1755,7 @@ int main(void) {
     /* linux aio (Huly QB-1283): where the backend runs, each order must be witnessed -- five tries each -- and the
        fallback held; an order never seen, or a loop or a pipe that cannot be made while the kernel still offers linux
        aio -- asked once more, as the first group's loop is --, FAILS: a skip there let the defect it holds back in
-       unnoticed (review 40 m4, review 43 d1). Only a host property skips what needs it: /proc/self absent (order B), no
+       unnoticed. Only a host property skips what needs it: /proc/self absent (order B), no
        pseudo-terminal (the fallback's three), a kernel no longer granting a linux aio loop (its quota taken meanwhile).
        Where linux aio is absent the line above said so once. */
     if (aio_ok) {
@@ -1828,7 +1828,7 @@ int main(void) {
                 OK(r == 1 && ctl_calls == 2 && lf_told == 2 && (lf_events & EV_ERROR) && took < 0.25, name);
             }
         }
-        /* the embedded epoll set's poll (review 53 d4): three tries each to see its completion in the ring */
+        /* the embedded epoll set's poll: three tries each to see its completion in the ring */
         for (int mode = ES_AT_START; mode <= ES_MID_WAIT; ++mode) {
             const char *leg = mode == ES_RESUBMIT   ? "linux aio: the embedded epoll set's poll, submitted again after a drain that fed nobody"
                               : mode == ES_MID_WAIT ? "linux aio: the embedded epoll set's poll completed in the wait for a terminal no watcher wants"
@@ -1870,7 +1870,7 @@ int main(void) {
                 }
             }
         }
-        /* the two terms that drain rests on (review 54 m1): three tries each to see the completions in the ring */
+        /* the two terms that drain rests on: three tries each to see the completions in the ring */
         for (int mode = EC_RING; mode <= EC_PENDING; ++mode) {
             const char *leg = mode == EC_RING   ? "linux aio: a pipe's completion and the embedded epoll set's, found together in the ring as a blocking pass begins, the set's drain feeding nobody"
                               : mode == EC_WAIT ? "linux aio: a pipe's completion and the embedded epoll set's, both in the same wait, the set's drain feeding nobody"
@@ -1901,10 +1901,10 @@ int main(void) {
                     snprintf(text, sizeof text, "%s: the completions never reached the ring within 2 s, in three tries: no witness", leg);
                     OK(0, text);
                 } else if (mode == EC_PENDING) {
-                    snprintf(text, sizeof text, "%s: it tells, and the pass ends at once (%.3f s of its 1 s timer; the pipe told %d once the pending events were invoked, review 54 m1)", leg, took, ec_pipe_told);
+                    snprintf(text, sizeof text, "%s: it tells, and the pass ends at once (%.3f s of its 1 s timer; the pipe told %d once the pending events were invoked)", leg, took, ec_pipe_told);
                     OK(took < 0.25 && lb_fired == 0 && ec_pipe_told == 1, text);
                 } else {
-                    snprintf(text, sizeof text, "%s: two told, the pipe's among them, and the pass ends at once (%.3f s of its 1 s timer, the pipe told %d, review 54 m1)", leg, took, ec_pipe_told);
+                    snprintf(text, sizeof text, "%s: two told, the pipe's among them, and the pass ends at once (%.3f s of its 1 s timer, the pipe told %d)", leg, took, ec_pipe_told);
                     OK(took < 0.25 && lb_fired == 0 && ec_pipe_told == 1, text);
                 }
             }

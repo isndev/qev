@@ -227,14 +227,14 @@ else res cmake-static FAIL "build error: $(why b-static-cfg.log b-static.log)"; 
 # wallclock everywhere (ev.c without a monotonic clock), and on Linux linux-internals and
 # linux-internals-size, each by its name: the size build is the only one that compiles ev.c's
 # syscall asm, and a count could not see a suite go (qb Huly QB-1283) -- once the suites were
-# counted at all: a configure that failed is named by why() (review 47 m2). Whether the Linux
+# counted at all: a configure that failed is named by why(). Whether the Linux
 # internals must be there is asked of the HOST -- does <sys/timerfd.h> compile -- never of the
 # build's cache, the very input of the registration checked: a configure that lost the header
-# while the host has it fails here (review 48 d9). And the other disagreement -- the probe
+# while the host has it fails here. And the other disagreement -- the probe
 # failing while CMake found the header -- is the probe's own failure, never the host's (a CC that
 # takes no source from its standard input, a link that fails): named here and by the no-aio cell,
 # which both fail; silent, the internals' names were not required and that cell skipped as on a
-# host without the header (review 49 d9).
+# host without the header.
 REGISTERED=$(ctest --test-dir b-static -N 2>/dev/null | grep -c 'Test #' || true)
 UNREGISTERED=""
 HOST_TIMERFD=0
@@ -260,10 +260,10 @@ if [ "$REGISTERED" -gt 0 ]; then
   fi
 fi
 # A probe that is the one wrong is said as that, never under "not registered:" -- every suite may be registered then
-# (review 50 d6). And the suites' NOTE lines -- a signal leg's try that witnessed nothing and was made again -- are
+# as well. And the suites' NOTE lines -- a signal leg's try that witnessed nothing and was made again -- are
 # counted from CTest's own record of every test's output (Testing/Temporary/LastTest.log: a passing test's output is
 # in no other log), the first one quoted: a RESULT line is all a CI job log shows of this cell, and a leg that needed
-# two or three tries left no trace there (review 50 m1).
+# two or three tries left no trace there.
 if [ "$REGISTERED" -ge 4 ] && [ -z "$UNREGISTERED" ] && [ -z "$PROBE_WRONG" ] && ctest --test-dir b-static --output-on-failure >b-static-ctest.log 2>&1; then
   EXECUTED=$(grep -cE '^[[:space:]]*[0-9]+/[0-9]+ Test' b-static-ctest.log || true)
   SKIPPED=$(grep -c '\*\*\*Skipped' b-static-ctest.log || true)
@@ -406,8 +406,8 @@ else res cxx-single-loop-profile FAIL "compile: $(why cxx-single-ev.log cxx-suit
 # exit status, the checks that failed and the loop's own fatal error line: a suite that aborts
 # prints no FAIL line and no summary, and the cell's message was then empty (qb Huly QB-1283).
 # test-event-compat that does not LINK is said as that, by the symbol the linker names: it was an
-# exit status of 1 and nothing more, the linker's lines holding no "FAIL" (review 50 d6). And the
-# loop suite's NOTE lines are counted, as the full-suites cell counts them (review 50 m1).
+# exit status of 1 and nothing more, the linker's lines holding no "FAIL". And the
+# loop suite's NOTE lines are counted, as the full-suites cell counts them.
 if cmake -S . -B b-optin -DCMAKE_BUILD_TYPE=Release -DQB_EV_USE_LINUXAIO=ON -DQB_EV_LIBEVENT_COMPAT=ON >b-optin-cfg.log 2>&1 \
    && cmake --build b-optin -j >b-optin.log 2>&1; then
   W=$(grep -ci 'warning:' b-optin.log)
@@ -429,7 +429,7 @@ else res opt-in-profile FAIL "build error: $(why b-optin-cfg.log b-optin.log)"; 
 
 # ---- cell: the Linux internals test without <linux/aio_abi.h> --------------
 # ev.c turns linux aio off without the header, and test-linux-internals then compiles its aio checks out: they read
-# the loop's aio state, which exists only with the backend (qb Huly QB-1283, review 40 m1 -- unguarded, they stopped
+# the loop's aio state, which exists only with the backend (qb Huly QB-1283 -- unguarded, they stopped
 # the default build of such a host). Every runner has the header, so the cell plays a host without it:
 # check_include_file keeps the cache entry it is given (HAVE_LINUX_AIO_ABI_H 0, read back from the generated
 # ev_config.h), and a <linux/aio_abi.h> that is an #error comes before the system's on the include path
@@ -437,9 +437,9 @@ else res opt-in-profile FAIL "build error: $(why b-optin-cfg.log b-optin.log)"; 
 # target carries -Wall -Wextra (CMakeLists) and may raise no warning of its own here; its aio checks must say once
 # that they are compiled out.
 if [ "$(uname -s)" = Linux ] && [ -n "$PROBE_WRONG" ]; then
-  res no-aio-header-internals FAIL "$PROBE_WRONG (review 49 d9)"
+  res no-aio-header-internals FAIL "$PROBE_WRONG"
 elif [ "$(uname -s)" = Linux ] && [ "$HOST_TIMERFD" != 1 ]; then
-  res no-aio-header-internals SKIP "no <sys/timerfd.h> on this host: CMake builds no linux-internals here (review 48 d9)"
+  res no-aio-header-internals SKIP "no <sys/timerfd.h> on this host: CMake builds no linux-internals here"
 elif [ "$(uname -s)" = Linux ]; then
   mkdir -p shadow-aio/linux
   printf '#error "<linux/aio_abi.h> is absent on the host this cell plays"\n' > shadow-aio/linux/aio_abi.h

@@ -52,6 +52,7 @@
 #include <unistd.h>
 static int ctl_refuse_fd = -1, ctl_watched_fd = -1, ctl_calls;
 static int ctl_last_op = -1, ctl_last_rc; /* the last call on ctl_watched_fd, a removal included (review 53 d8) */
+static int ctl_refuse_del_fd = -1;        /* its next removal refused, once: the set keeps it (review 53 d4) */
 static int
 qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
     int rc;
@@ -59,6 +60,11 @@ qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
         ++ctl_calls;
     if (fd == ctl_refuse_fd && op != EPOLL_CTL_DEL) {
         errno = ENOSPC;
+        return -1;
+    }
+    if (fd == ctl_refuse_del_fd && op == EPOLL_CTL_DEL) {
+        ctl_refuse_del_fd = -2; /* refused: said to the leg */
+        errno             = ENOENT;
         return -1;
     }
     rc = epoll_ctl(epfd, op, fd, ev);
@@ -69,6 +75,21 @@ qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
     return rc;
 }
 #define epoll_ctl qev_test_epoll_ctl
+/* and epoll_wait, for linux aio's embedded set (review 53 d4): armed, the first wait that finds nothing writes a line
+   to ew_write_fd -- a pseudo-terminal's master, its slave watched in that set -- as it returns */
+static int ew_write_fd = -1;
+static int
+qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout) {
+    int const n = epoll_wait(epfd, events, maxevents, timeout);
+    if (n == 0 && ew_write_fd >= 0) {
+        int const master = ew_write_fd;
+        ew_write_fd      = -1;
+        if (write(master, "z\n", 2) != 2)
+            ew_write_fd = -2; /* the line was not written: the leg says so */
+    }
+    return n;
+}
+#define epoll_wait qev_test_epoll_wait
 #include "../ev.c"
 
 #include <fcntl.h>
@@ -814,6 +835,280 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
     return 1;
 }
 
+/* Linux aio, the embedded epoll set's poll (review 53 d4): a pseudo-terminal aio refuses is watched in the set, and the
+   set through its own descriptor's poll. Its watcher is told a line, the line is read, and a non-blocking pass submits
+   the set's poll again, the terminal not ready. Three modes.
+   ES_AT_START: a second line makes the terminal ready, the set's poll completes -- seen in the ring, white-box --, and
+   the watcher is stopped: its reify takes the terminal out of the set. The blocking pass after it finds that completion
+   as it begins, and the set's drain feeds nobody: the pass must wait its 0.1 s timer (it ended at once, with nothing to
+   invoke).
+   ES_RESUBMIT: the same, a second terminal watched in the set and made ready -- a line written to its master by the
+   epoll_wait wrapper -- as that drain returns with nothing: the set's poll, one-shot and spent, must be submitted again
+   before the wait goes on, and it ends the pass at once, that line told (blind to the set until the next pass, the
+   pass waited its 0.5 s timer out).
+   ES_MID_WAIT: the watcher stopped, its removal from the set refused once (the epoll_ctl wrapper): the set keeps a
+   terminal no watcher wants, as it does a completion posted late, and the line that makes it ready is written by the
+   loop's release callback as the wait begins -- the set's poll completes in the wait, its drain feeds nobody, and the
+   pass must wait on to its 0.1 s timer.
+   Returns -1 with no linux aio loop, -2 with no pseudo-terminal, -4 when a master refused a line, -5 when the first
+   terminal was not handed to the set, or not told, or its removal not refused, 0 when the set's completion never
+   reached the ring within 2 s (no witness), 1 otherwise; *took is the blocking pass, es_told what each watcher was
+   told. */
+enum { ES_AT_START, ES_RESUBMIT, ES_MID_WAIT };
+static int  es_told[2];
+static int  es_line_fd = -1; /* ES_MID_WAIT: where the loop's release callback writes a line, once */
+static void es_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) r; ++es_told[w->data != 0]; }
+static void es_on_release(struct ev_loop *l) {
+    (void) l;
+    if (es_line_fd >= 0) {
+        int const master = es_line_fd;
+        es_line_fd       = -1;
+        if (write(master, "w\n", 2) != 2)
+            es_line_fd = -2;
+    }
+}
+static int linuxaio_epoll_set_stale(int mode, double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    int             master, slave, master2 = -1, slave2 = -1, i, r = 1;
+    int const       second = mode == ES_RESUBMIT;
+    unsigned        head = 0, tail = 0;
+    char            line[16];
+    ev_io           w, w2;
+    ev_timer        t;
+    ev_tstamp       began;
+    if (!l)
+        return -1;
+    if (open_pty(&master, &slave) != 0) {
+        ev_loop_destroy(l);
+        return -2;
+    }
+    if (second && open_pty(&master2, &slave2) != 0) {
+        close(slave);
+        close(master);
+        ev_loop_destroy(l);
+        return -2;
+    }
+    es_told[0] = es_told[1] = 0;
+    ev_io_init(&w, es_io_cb, slave, EV_READ); w.data = 0; ev_io_start(l, &w);
+    if (second) { ev_io_init(&w2, es_io_cb, slave2, EV_READ); w2.data = &w2; ev_io_start(l, &w2); }
+    ev_run(l, EVRUN_NOWAIT); /* submitted: aio refuses them, not ready, and the fallback hands them to the set */
+    if (l->linuxaio_iocbps[slave]->io.aio_reqprio >= 0 || (second && l->linuxaio_iocbps[slave2]->io.aio_reqprio >= 0))
+        r = -5;
+    else if (write(master, "x\n", 2) != 2)
+        r = -4;
+    for (i = 0; r == 1 && i < 2000 && es_told[0] == 0; ++i) { /* told through the set: its poll's completion, drained */
+        ev_run(l, EVRUN_NOWAIT);
+        msleep(1);
+    }
+    if (r == 1 && (es_told[0] != 1 || read(slave, line, sizeof line) <= 0))
+        r = -5; /* not told, or its line not read: the terminal stays ready */
+    if (r == 1) {
+        ev_run(l, EVRUN_NOWAIT); /* the set's poll submitted again, nothing ready in the set */
+        if (mode != ES_MID_WAIT && write(master, "y\n", 2) != 2)
+            r = -4;
+    }
+    for (i = 0; r == 1 && mode != ES_MID_WAIT && i < 2000; ++i) { /* the set's poll completes: waited for in the ring */
+        aio_ring_ends(l, &head, &tail);
+        if (head != tail)
+            break;
+        msleep(1);
+    }
+    if (r == 1 && mode != ES_MID_WAIT && head == tail)
+        r = 0;
+    if (r == 1) {
+        if (mode == ES_MID_WAIT)
+            ctl_refuse_del_fd = slave;
+        ev_io_stop(l, &w); /* its reify, at the next pass, takes the terminal out of the set */
+        if (second)
+            ew_write_fd = master2;
+        if (mode == ES_MID_WAIT) {
+            es_line_fd = master;
+            ev_set_loop_release_cb(l, es_on_release, 0);
+        }
+        lb_fired = 0;
+        began    = ev_time();
+        ev_now_update(l);
+        ev_timer_init(&t, lb_timer_cb, second ? 0.5 : 0.1, 0.); ev_timer_start(l, &t);
+        ev_run(l, EVRUN_ONCE);
+        *took = ev_time() - began;
+        ev_set_loop_release_cb(l, 0, 0);
+        if (ew_write_fd == -2 || es_line_fd == -2)
+            r = -4;
+        else if (mode == ES_MID_WAIT && (ctl_refuse_del_fd != -2 || es_line_fd != -1))
+            r = -5; /* its removal was not refused, or no line was written as the wait began */
+        ev_timer_stop(l, &t);
+    }
+    ew_write_fd = es_line_fd = ctl_refuse_del_fd = -1;
+    if (ev_is_active(&w))
+        ev_io_stop(l, &w);
+    if (second)
+        ev_io_stop(l, &w2);
+    ev_loop_destroy(l);
+    close(slave);
+    close(master);
+    if (second) {
+        close(slave2);
+        close(master2);
+    }
+    return r;
+}
+
+/* Linux aio, the two terms linuxaio_epoll_tells() rests on (review 54 m1). It clears the set's watcher, drains the set,
+   and when that drain feeds nothing it submits the set's poll again and the pass waits on: right only when the one
+   completion that told IS the set's poll -- exactly one told (`told == 1` as the pass begins, `got == 1` in the wait),
+   and the set's watcher was not pending before this parse (`epoll_check`). Three modes, each a blocking pass with a 1 s
+   timer, a pipe watched beside a terminal in the set (the terminal told once through the set, its line read, the set's
+   poll submitted again first):
+   EC_RING: the pipe's byte and the terminal's line both written, both completions waited for in the ring, the line read
+   -- the set's drain will feed nothing --, then the pass: it finds the two as it begins, the pipe's tells, and the pass
+   ends at once (counting more than one as the set's poll, it waited its 1 s out, the pipe's event pending).
+   EC_WAIT: the same written by the loop's release callback as the wait begins, which waits for both completions in the
+   ring and reads the line before the wait is made: io_getevents returns one, the ring the other -- two in that wait;
+   what making that witness took is taken out of the pass's time, and one that took half a second or more is none.
+   EC_PENDING: the set's watcher left pending into the pass -- a no-op invoke-pending callback (libev's pattern for
+   pending events handed to another thread), the terminal's line seen in the ring and one non-blocking pass that parses
+   it --, the line read, the set's poll submitted again by the pass's reify; the pipe's byte alone in the ring as the
+   pass begins: it tells, and the pass ends at once (taking it for the set's poll, the pass drained an empty set,
+   submitted the in-flight poll a second time and waited its 1 s out).
+   Returns -1 with no linux aio loop, -2 with no pseudo-terminal or pipe, -4 when a write was refused, -5 when the
+   terminal was not handed to the set or not told through it, its line not read, or the set's watcher not left pending
+   (EC_PENDING), 0 when the completions never reached the ring within 2 s (no witness), 1 otherwise; *took is the
+   blocking pass (EC_WAIT: less its witness), ec_pipe_told what the pipe's watcher was told (EC_PENDING: once the
+   pending events are invoked). */
+enum { EC_RING, EC_WAIT, EC_PENDING };
+static int ec_pipe_told, ec_term_told;
+static int ec_wait_pipe = -1, ec_wait_master = -1, ec_wait_slave = -1, ec_wait_said; /* EC_WAIT, armed once */
+static ev_tstamp ec_wait_spent; /* EC_WAIT: what making the witness took, inside the pass -- taken out of it */
+static void ec_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) r; ++*(w->data ? &ec_pipe_told : &ec_term_told); }
+static void ec_hold_pending(struct ev_loop *l) { (void) l; }
+/* completions in a linux aio loop's ring, read or not */
+static unsigned aio_ring_count(struct ev_loop *l) {
+    struct aio_ring *ring = (struct aio_ring *) l->linuxaio_ctx;
+    unsigned const   head = *(volatile unsigned *) &ring->head, tail = *(volatile unsigned *) &ring->tail;
+    return tail >= head ? tail - head : ring->nr - head + tail;
+}
+static int ec_ring_holds(struct ev_loop *l, unsigned n) {
+    int i;
+    for (i = 0; i < 2000 && aio_ring_count(l) < n; ++i)
+        msleep(1);
+    return aio_ring_count(l) >= n;
+}
+static void ec_on_release(struct ev_loop *l) {
+    char            line[16];
+    ev_tstamp const began = ev_time();
+    if (ec_wait_master < 0)
+        return;
+    if (write(ec_wait_pipe, "p", 1) != 1 || write(ec_wait_master, "w\n", 2) != 2)
+        ec_wait_said = -4;
+    else if (!ec_ring_holds(l, 2))
+        ec_wait_said = 0;
+    else
+        ec_wait_said = read(ec_wait_slave, line, sizeof line) > 0 ? 1 : -5;
+    ec_wait_master = -1;
+    /* the witness is made inside the pass, as its wait begins: what that took is the host's (a terminal's line
+       delivered late, a sanitizer), never the pass's -- taken out of the pass's time by the leg (review 55 d6); and one
+       that took half the 1 s timer's or more is no witness, made again: the timer would be judged against a wait that
+       no longer bounds it */
+    ec_wait_spent = ev_time() - began;
+    if (ec_wait_said == 1 && ec_wait_spent >= 0.5)
+        ec_wait_said = 0;
+}
+static int linuxaio_epoll_set_count(int mode, double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    int             master, slave, fds[2], i, r = 1;
+    char            line[16];
+    ev_io           w, p;
+    ev_timer        t;
+    ev_tstamp       began;
+    if (!l)
+        return -1;
+    if (open_pty(&master, &slave) != 0) {
+        ev_loop_destroy(l);
+        return -2;
+    }
+    if (pipe(fds) != 0) {
+        close(slave);
+        close(master);
+        ev_loop_destroy(l);
+        return -2;
+    }
+    (void) fcntl(slave, F_SETFL, fcntl(slave, F_GETFL) | O_NONBLOCK); /* a read that finds no line says so */
+    ec_pipe_told = ec_term_told = 0;
+    ev_io_init(&w, ec_io_cb, slave, EV_READ); w.data = 0; ev_io_start(l, &w);
+    ev_io_init(&p, ec_io_cb, fds[0], EV_READ); p.data = &p; ev_io_start(l, &p);
+    ev_run(l, EVRUN_NOWAIT); /* submitted: the terminal refused by aio and handed to the set, the pipe's poll in flight */
+    if (l->linuxaio_iocbps[slave]->io.aio_reqprio >= 0)
+        r = -5;
+    else if (write(master, "x\n", 2) != 2)
+        r = -4;
+    if (r == 1 && mode == EC_PENDING) {
+        /* the set's poll completes for the line; one non-blocking pass parses it, its invocation held: still pending */
+        if (!ec_ring_holds(l, 1))
+            r = 0;
+        else {
+            ev_set_invoke_pending_cb(l, ec_hold_pending);
+            ev_run(l, EVRUN_NOWAIT);
+            if (!ev_is_pending(&l->linuxaio_epoll_w) || read(slave, line, sizeof line) <= 0)
+                r = -5;
+        }
+    } else {
+        for (i = 0; r == 1 && i < 2000 && ec_term_told == 0; ++i) { /* told through the set: its poll's completion */
+            ev_run(l, EVRUN_NOWAIT);
+            msleep(1);
+        }
+        if (r == 1 && (ec_term_told != 1 || read(slave, line, sizeof line) <= 0))
+            r = -5;
+        if (r == 1)
+            ev_run(l, EVRUN_NOWAIT); /* the set's poll submitted again, nothing ready in the set */
+    }
+    if (r == 1 && mode == EC_RING) {
+        if (write(fds[1], "p", 1) != 1 || write(master, "y\n", 2) != 2)
+            r = -4;
+        else if (!ec_ring_holds(l, 2))
+            r = 0;
+        else if (read(slave, line, sizeof line) <= 0)
+            r = -5;
+    } else if (r == 1 && mode == EC_PENDING) {
+        if (write(fds[1], "p", 1) != 1)
+            r = -4;
+        else if (!ec_ring_holds(l, 1))
+            r = 0;
+    } else if (r == 1) {
+        ec_wait_pipe   = fds[1];
+        ec_wait_slave  = slave;
+        ec_wait_said   = -6;
+        ec_wait_spent  = 0.;
+        ec_wait_master = master;
+        ev_set_loop_release_cb(l, ec_on_release, 0);
+    }
+    if (r == 1) {
+        lb_fired = 0;
+        began    = ev_time();
+        ev_now_update(l);
+        ev_timer_init(&t, lb_timer_cb, 1., 0.); ev_timer_start(l, &t);
+        ev_run(l, EVRUN_ONCE);
+        *took = ev_time() - began - (mode == EC_WAIT ? ec_wait_spent : 0.); /* the pass alone (review 55 d6) */
+        ev_set_loop_release_cb(l, 0, 0);
+        if (mode == EC_WAIT && ec_wait_said != 1)
+            r = ec_wait_said == -6 ? -5 : ec_wait_said; /* the callback never ran, or could not make its witness */
+        if (mode == EC_PENDING) {
+            ev_set_invoke_pending_cb(l, ev_invoke_pending);
+            ev_invoke_pending(l); /* what the pass left pending: the pipe's watcher among it */
+        }
+        ev_timer_stop(l, &t);
+    }
+    ec_wait_master = -1;
+    ev_set_loop_release_cb(l, 0, 0);
+    ev_set_invoke_pending_cb(l, ev_invoke_pending);
+    ev_io_stop(l, &w);
+    ev_io_stop(l, &p);
+    ev_loop_destroy(l);
+    close(slave);
+    close(master);
+    close(fds[0]);
+    close(fds[1]);
+    return r;
+}
 #endif
 
 /* epoll, a watcher started while the wait runs -- as another thread starts one under EV_RELEASE_CB; here from the
@@ -973,6 +1268,20 @@ static int linuxaio_fallback(int refuse, int restart, double *took, int *handed_
     (void) restart;
     (void) took;
     (void) handed_to_epoll;
+    return -1;
+}
+enum { ES_AT_START, ES_RESUBMIT, ES_MID_WAIT };
+static int es_told[2];
+static int linuxaio_epoll_set_stale(int mode, double *took) {
+    (void) mode;
+    (void) took;
+    return -1;
+}
+enum { EC_RING, EC_WAIT, EC_PENDING };
+static int ec_pipe_told;
+static int linuxaio_epoll_set_count(int mode, double *took) {
+    (void) mode;
+    (void) took;
     return -1;
 }
 #endif
@@ -1390,6 +1699,87 @@ int main(void) {
                 expected += 1;
                 snprintf(name, sizeof name, "linux aio: killed there and started again by its callback, it is asked for again -- epoll asked twice -- and told again at the next pass (%.3f s, QB-1283)", took);
                 OK(r == 1 && ctl_calls == 2 && lf_told == 2 && (lf_events & EV_ERROR) && took < 0.25, name);
+            }
+        }
+        /* the embedded epoll set's poll (review 53 d4): three tries each to see its completion in the ring */
+        for (int mode = ES_AT_START; mode <= ES_MID_WAIT; ++mode) {
+            const char *leg = mode == ES_RESUBMIT   ? "linux aio: the embedded epoll set's poll, submitted again after a drain that fed nobody"
+                              : mode == ES_MID_WAIT ? "linux aio: the embedded epoll set's poll completed in the wait for a terminal no watcher wants"
+                                                    : "linux aio: the embedded epoll set's poll completed before its terminal's watcher was stopped";
+            int         tries;
+            char        text[480];
+            took = 0.;
+            for (tries = 0, r = 0; tries < 3 && r == 0; ++tries)
+                r = linuxaio_epoll_set_stale(mode, &took);
+            if (r == -1 && aio_offered()) {
+                printf("  NOTE  %s: its loop refused once, asked again\n", leg);
+                for (tries = 0, r = 0; tries < 3 && r == 0; ++tries)
+                    r = linuxaio_epoll_set_stale(mode, &took);
+            }
+            if (r == -2)
+                SKIP(leg, "no pseudo-terminal on this host");
+            else if (r == -1 && !aio_offered())
+                SKIP(leg, "the kernel no longer grants a linux aio loop: its io_setup quota was taken meanwhile");
+            else {
+                expected += 1;
+                if (r < 0) {
+                    snprintf(text, sizeof text, "%s: %s", leg,
+                             r == -4   ? "a master refused the line written to it"
+                             : r == -5 ? "the terminal was not handed to the set, its line not told and read, or its removal not refused"
+                                       : "no linux aio loop, where the kernel offers it");
+                    OK(0, text);
+                } else if (r == 0) {
+                    snprintf(text, sizeof text, "%s: its completion never reached the ring within 2 s, in three tries: no witness", leg);
+                    OK(0, text);
+                } else if (mode == ES_AT_START) {
+                    snprintf(text, sizeof text, "%s, the terminal still ready: found in the ring as the blocking pass begins, it feeds nobody and ends no pass -- it waits its 0.1 s timer (%.3f s, told %d, QB-1283)", leg, took, es_told[0]);
+                    OK(took >= 0.05 && lb_fired == 1 && es_told[0] == 1, text);
+                } else if (mode == ES_MID_WAIT) {
+                    snprintf(text, sizeof text, "%s: its drain feeds nobody, and the pass waits on to its 0.1 s timer (%.3f s, told %d, QB-1283)", leg, took, es_told[0]);
+                    OK(took >= 0.05 && lb_fired == 1 && es_told[0] == 1, text);
+                } else {
+                    snprintf(text, sizeof text, "%s: a second terminal ready as that drain returned is seen by the wait that goes on, and ends the pass at once (%.3f s, told %d, QB-1283)", leg, took, es_told[1]);
+                    OK(took < 0.25 && lb_fired == 0 && es_told[1] == 1 && es_told[0] == 1, text);
+                }
+            }
+        }
+        /* the two terms that drain rests on (review 54 m1): three tries each to see the completions in the ring */
+        for (int mode = EC_RING; mode <= EC_PENDING; ++mode) {
+            const char *leg = mode == EC_RING   ? "linux aio: a pipe's completion and the embedded epoll set's, found together in the ring as a blocking pass begins, the set's drain feeding nobody"
+                              : mode == EC_WAIT ? "linux aio: a pipe's completion and the embedded epoll set's, both in the same wait, the set's drain feeding nobody"
+                                                : "linux aio: the embedded epoll set's watcher still pending as a blocking pass begins (a no-op invoke-pending callback), a pipe's completion alone in the ring";
+            int         tries;
+            char        text[520];
+            took = 0.;
+            for (tries = 0, r = 0; tries < 3 && r == 0; ++tries)
+                r = linuxaio_epoll_set_count(mode, &took);
+            if (r == -1 && aio_offered()) {
+                printf("  NOTE  %s: its loop refused once, asked again\n", leg);
+                for (tries = 0, r = 0; tries < 3 && r == 0; ++tries)
+                    r = linuxaio_epoll_set_count(mode, &took);
+            }
+            if (r == -2)
+                SKIP(leg, "no pseudo-terminal or no pipe on this host");
+            else if (r == -1 && !aio_offered())
+                SKIP(leg, "the kernel no longer grants a linux aio loop: its io_setup quota was taken meanwhile");
+            else {
+                expected += 1;
+                if (r < 0) {
+                    snprintf(text, sizeof text, "%s: %s", leg,
+                             r == -4   ? "a write was refused"
+                             : r == -5 ? "the terminal was not handed to the set or told through it, its line not read, or the set's watcher not left pending"
+                                       : "no linux aio loop, where the kernel offers it");
+                    OK(0, text);
+                } else if (r == 0) {
+                    snprintf(text, sizeof text, "%s: the completions never reached the ring within 2 s, in three tries: no witness", leg);
+                    OK(0, text);
+                } else if (mode == EC_PENDING) {
+                    snprintf(text, sizeof text, "%s: it tells, and the pass ends at once (%.3f s of its 1 s timer; the pipe told %d once the pending events were invoked, review 54 m1)", leg, took, ec_pipe_told);
+                    OK(took < 0.25 && lb_fired == 0 && ec_pipe_told == 1, text);
+                } else {
+                    snprintf(text, sizeof text, "%s: two told, the pipe's among them, and the pass ends at once (%.3f s of its 1 s timer, the pipe told %d, review 54 m1)", leg, took, ec_pipe_told);
+                    OK(took < 0.25 && lb_fired == 0 && ec_pipe_told == 1, text);
+                }
             }
         }
     }

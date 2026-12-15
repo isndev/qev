@@ -299,6 +299,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   epoll's and linux aio's do --, and stepped back as the pass submits a stopped watcher's removal, whose completions
   change nothing -- the wait made again ends the pass at its 0.4 s. Every qb build has a monotonic clock: this is an
   embedder's build.
+- **linux aio: a blocking pass waits for its deadline after a watcher was stopped on a descriptor its epoll fallback
+  watches (qb Huly QB-1283).** The descriptors `io_submit` refuses -- a terminal, polled for input -- are watched in an
+  embedded epoll set, and the set through its own descriptor's aio poll. A watcher stopped on one of them has it taken
+  out of the set by its reify, but a completion of the set's poll posted before -- the descriptor became ready while
+  its watcher was active -- was found by the next blocking pass and ended it at once, with nothing to invoke: the
+  drain of the set fed nobody. On a blocking pass that completion, the one that told, now tells as the set's drain
+  says: fed a watcher -- by the descriptors' masks, so that a watcher another thread changed during the wait still
+  ends the pass, as on epoll --, or asked for the kernel's state to be made again, it ends the pass; fed nobody, the
+  set's poll -- one-shot, spent -- is submitted again at once and the wait goes on for the time left. A non-blocking
+  pass makes one compare more, and reads 0.2 to 0.3 ns (1 %) more with clang 19 and g++-14 over alignment families of
+  each build -- not that compare's cost: a copy without it on that pass measured the same. `test-linux-internals` holds
+  it on a pseudo-terminal: the completion found as the pass begins, the wait that goes on seeing a second terminal made
+  ready then, and a completion in the wait for a terminal no watcher wants.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

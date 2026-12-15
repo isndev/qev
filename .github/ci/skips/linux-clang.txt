@@ -1,0 +1,18 @@
+# What this CI row is known not to run, one `<cell>|<suite>|<name> (<reason>)` a line, compared exactly and both ways
+# with the NOTRUN lines of its run by scripts/skip-list.sh: a line not here fails the row, and so does a line here
+# that did not happen. A backend the host refused reads `per-backend-smoke|-|backend <name> refused by this host`, a
+# cell that reported SKIP `<cell>|-|cell skipped: <its reason>`. Change it only from a run of the row itself.
+# the default build compiles no linux aio: the loop suite's QB-338 cases say so once
+cmake-full-suites|loops|linux aio: lifecycle, regrow and fallback return every allocation (QB-338) (EV_USE_LINUXAIO is 0 in this build (QB_EV_USE_LINUXAIO=OFF))
+# the default build's archive: no kqueue, no event ports, no linux aio on Linux
+per-backend-smoke|-|backend kqueue refused by this host
+per-backend-smoke|-|backend port refused by this host
+per-backend-smoke|-|backend linuxaio refused by this host
+# the cell's own subject: linux aio compiled out, said once
+no-aio-header-internals|linux-internals|linux aio: its own epoll fd, its two wake orders and its EINVAL fallback (not compiled in: no <linux/aio_abi.h>, io_getevents or epoll)
+# the reduced profile compiles five watcher families out
+reduced-profile|watchers|idle (EV_IDLE_ENABLE is 0 in this build)
+reduced-profile|watchers|prepare/check (EV_PREPARE_ENABLE is 0 in this build)
+reduced-profile|watchers|fork (EV_FORK_ENABLE is 0 in this build)
+reduced-profile|watchers|child (EV_CHILD_ENABLE is 0 in this build)
+reduced-profile|watchers|embed (EV_EMBED_ENABLE is 0 in this build)

@@ -91,6 +91,8 @@ jobs:
           STRICT: 1
           CC: ${{ matrix.cc == 'gcc' && 'gcc' || 'clang' }}
           CXX: ${{ matrix.cc == 'gcc' && 'g++' || 'clang++' }}
+          # the row's name: what it did not run is held against .github/ci/skips/<row>.txt, exactly
+          QEV_ROW: linux-${{ matrix.cc }}
         run: bash scripts/test-build-matrix.sh native
 
   macos:
@@ -108,6 +110,7 @@ jobs:
       - name: Build matrix
         env:
           STRICT: 1
+          QEV_ROW: macos
         run: bash scripts/test-build-matrix.sh native
 
   windows:
@@ -155,6 +158,16 @@ jobs:
           n=$(ctest --test-dir build-shared -C Release -N | sed -n 's/^Total Tests: //p')
           echo "registered tests (shared): ${n:-0}"
           [ "${n:-0}" -ge 6 ] || { echo "::error::the shared build registered ${n:-0} tests, expected at least 6"; exit 1; }
+      # Every suite prints a case it could not run as a SKIP line and still passes, and CTest counts none of them:
+      # each one of both builds is named here, every suite's summary line with them, and held against this row's
+      # list (.github/ci/skips/windows-msvc.txt), exactly and both ways (Huly QB-1283).
+      - name: What the row did not run
+        shell: bash
+        run: |
+          bash scripts/skip-list.sh ctest windows-static build/Testing/Temporary/LastTest.log > notrun.log
+          bash scripts/skip-list.sh ctest windows-shared build-shared/Testing/Temporary/LastTest.log >> notrun.log
+          cat notrun.log
+          bash scripts/skip-list.sh compare windows-msvc notrun.log
       # The invariant the artefact naming exists for. It needs an ARCHIVE, so it cannot live in a
       # source-level check.
       #   ev_*      EXPECTED - the library keeps libev's API names, so a migrating consumer

@@ -1,0 +1,12 @@
+# What this CI row is known not to run, one `<cell>|<suite>|<name> (<reason>)` a line, compared exactly and both ways
+# with the NOTRUN lines of its run by scripts/skip-list.sh: a line not here fails the row, and so does a line here
+# that did not happen. A backend the host refused reads `per-backend-smoke|-|backend <name> refused by this host`, a
+# cell that reported SKIP `<cell>|-|cell skipped: <its reason>`. Change it only from a run of the row itself.
+# Both CTest runs of the job, the static build's and the shared library's, as windows-static and windows-shared.
+# The POSIX-only cases of the loop and watcher suites
+windows-static|loops|cross-thread ev_async_send (POSIX threads only in this test)
+windows-static|loops|real fork + ev_loop_fork (POSIX-only in this test)
+windows-static|watchers|child (EV_CHILD_ENABLE is 0 in this build)
+windows-shared|loops|cross-thread ev_async_send (POSIX threads only in this test)
+windows-shared|loops|real fork + ev_loop_fork (POSIX-only in this test)
+windows-shared|watchers|child (EV_CHILD_ENABLE is 0 in this build)

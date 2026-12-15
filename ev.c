@@ -3304,7 +3304,13 @@ fd_change(EV_P_ int fd, int flags) {
     }
 }
 
-/* the given fd is invalid/unusable, so make sure it doesn't hurt us anymore */
+/* the given fd is invalid/unusable, so make sure it doesn't hurt us anymore -- qev (Huly QB-1283): and make the next
+ * reify ask the backend again, whatever watchers the descriptor then has. A watcher its EV_ERROR callback starts again
+ * without ev_io_set -- the same events -- left the reify nothing that changed, and the backend that had refused it
+ * was never asked again: active and silent for good on Linux epoll, kqueue, event ports, io_uring and linux aio (poll
+ * and select kept it in their sets; Windows' epoll dropped it with its last watcher). Still refused, it is killed and
+ * told again -- a callback that starts it again at every EV_ERROR is called at every pass, as poll and select always
+ * did --; no longer refused (epoll's watch limit freed), it is watched; with no watcher, the stop's removal. */
 inline_speed ecb_cold void
 fd_kill(EV_P_ int fd) {
     ev_io *w;
@@ -3313,6 +3319,8 @@ fd_kill(EV_P_ int fd) {
         ev_io_stop(EV_A_ w);
         ev_feed_event(EV_A_(W) w, EV_ERROR | EV_READ | EV_WRITE);
     }
+
+    fd_change(EV_A_ fd, EV__IOFDSET | EV_ANFD_REIFY);
 }
 
 /* check whether the given fd is actually valid, for error recovery */

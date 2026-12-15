@@ -95,6 +95,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   blocking pass at once; in a build without assertions, a killed descriptor told without waiting): under kqueue the
   first three pin it and the kill leg holds the retry (a retry that waited after a kill went red there); the kqueue legs
   are required wherever kqueue is built in.
+- **A watcher its `EV_ERROR` callback starts again is asked for again (qb Huly QB-1283).** `fd_kill` stops a refused
+  descriptor's watchers and feeds them `EV_ERROR`; one the callback starts again with `ev_io_start` alone -- the same
+  descriptor, the same events -- left the next `fd_reify` nothing that changed, and `backend_modify` was never called
+  again: the watcher active and silent for good on Linux epoll, kqueue, event ports, io_uring and linux aio (poll and
+  select kept the descriptor in their sets; wepoll's `ev_io_stop` removes a socket's registration with its last
+  watcher). `fd_kill` now marks the descriptor `EV__IOFDSET`: the next reify asks the backend again, whatever watchers
+  it then has -- a descriptor still refused is killed and told again, one no longer refused is watched; with no watcher
+  left the request is the removal the stop asked for already. A callback that starts its watcher again at every
+  `EV_ERROR` on a descriptor that stays refused is therefore called at every pass, as under poll and select: the
+  watcher's stop is the answer `EV_ERROR` gives. `test-loops`' kill leg, in a build without assertions, starts the
+  killed watcher again and requires it told again at the next pass on every backend the build has (red without the fix
+  on epoll, kqueue, io_uring and linux aio -- event ports by reading, no lane runs them --; poll and select are its
+  controls); `test-linux-internals` holds it in every build, with assertions and without, on epoll (`epoll_ctl` refusing
+  a pipe with ENOSPC: told again; the refusal ended: a byte reaches it) and on linux aio's EINVAL fallback (a
+  pseudo-terminal its epoll refuses, started again: epoll asked again, the kill told again).
 - **A linux aio blocking pass waits for its deadline after a watcher was stopped, and tells a descriptor its submission
   killed without waiting (qb Huly QB-1283).** Stopping or changing a watcher cancels its poll, and the cancelled poll's
   event, of an older generation, ended the next blocking wait at once with nothing to tell; and the pass's changes are

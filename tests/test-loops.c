@@ -809,6 +809,7 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
         if (gone < 0) { snprintf(name, sizeof name, "%s: a killed descriptor told without waiting", backend); SKIP(name, "socket()"); ev_loop_destroy(l); return 0; }
         close(gone);
         cd_readable = cd_fired = cd_events = 0;
+        cd_restart = 1;
         began = ev_time();
         ev_now_update(l);
         ev_timer_init(&timer, cd_timer_cb, 0.5, 0.); ev_timer_start(l, &timer);
@@ -819,6 +820,13 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
         OK(cd_readable == 1 && (cd_events & EV_ERROR) && took < 0.25 && cd_fired == 0, name);
         cd_restart = cd_events = 0;
         ev_timer_stop(l, &timer);
+        began = ev_time();
+        ev_now_update(l);
+        ev_timer_set(&timer, 0.5, 0.); ev_timer_start(l, &timer);
+        ev_run(l, EVRUN_ONCE);
+        took = ev_time() - began;
+        snprintf(name, sizeof name, "%s: started again by its callback, the killed watcher is asked for again and told again at the next pass (%.3f s)", backend, (double) took);
+        OK(cd_readable == 2 && (cd_events & EV_ERROR) && took < 0.25 && cd_fired == 0, name);
         ev_io_stop(l, &on_closed);
         ev_timer_stop(l, &timer);
     }

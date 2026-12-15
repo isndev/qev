@@ -1018,6 +1018,63 @@ static int fallback_leg(int refuse, int restart, double *took, int *handed, cons
     return r;
 }
 
+/* epoll, a killed watcher started again (review 39 m4): its EV_ERROR callback starts it again with ev_io_start alone --
+   the same descriptor, the same events. The backend must be asked again at the next pass: still refused (ENOSPC), the
+   watcher is killed and told again in that pass; no longer refused, it is watched, and a byte on the pipe reaches it.
+   Until fd_kill asked for it the reify saw nothing that changed, and the watcher stayed active and silent for good.
+   Returns -1 with no epoll loop or no pipe. */
+static int  ra_told, ra_errors, ra_reads, ra_restart;
+static void ra_io_cb(struct ev_loop *l, ev_io *w, int r) {
+    ++ra_told;
+    if (r & EV_ERROR) {
+        ++ra_errors;
+        if (ra_restart)
+            ev_io_start(l, w); /* started again as it is: no ev_io_set */
+    } else if (r & EV_READ)
+        ++ra_reads;
+}
+static int restart_after_kill(int still_refused, double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_EPOLL);
+    int             fds[2];
+    ev_io           w;
+    ev_timer        t;
+    ev_tstamp       began;
+    if (!l)
+        return -1;
+    if (pipe(fds) != 0) {
+        ev_loop_destroy(l);
+        return -1;
+    }
+    ra_told = ra_errors = ra_reads = 0;
+    ra_restart    = 1;
+    ctl_refuse_fd = fds[0];
+    ev_io_init(&w, ra_io_cb, fds[0], EV_READ); ev_io_start(l, &w);
+    ev_run(l, EVRUN_NOWAIT); /* refused at the reify: killed, told, started again by its callback */
+    ra_restart = 0;
+    if (!still_refused) {
+        ctl_refuse_fd = -1; /* the watch limit freed */
+        if (write(fds[1], "x", 1) != 1) {
+            ev_io_stop(l, &w);
+            ev_loop_destroy(l);
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
+    }
+    began = ev_time();
+    ev_now_update(l);
+    ev_timer_init(&t, rk_timer_cb, 0.5, 0.); ev_timer_start(l, &t);
+    ev_run(l, EVRUN_ONCE); /* asked again */
+    *took = ev_time() - began;
+    ctl_refuse_fd = -1;
+    ev_io_stop(l, &w);
+    ev_timer_stop(l, &t);
+    ev_loop_destroy(l);
+    close(fds[0]);
+    close(fds[1]);
+    return 1;
+}
+
 /* The groups whose loops are made with ev_loop_new(EVFLAG_AUTO) -- io_uring loops under LIBEV_FLAGS=128 --: the
    environment's probe, the timerfd's two groups and inotify's, run on a thread of their own (on_own_thread). */
 static void auto_loop_groups(void *p) {
@@ -1202,6 +1259,35 @@ int main(void) {
                 snprintf(name, sizeof name, "linux aio: that pseudo-terminal, its epoll answering ENOSPC (asked once), is told EV_ERROR without the pass waiting its 0.5 s timeout (%.3f s, QB-1283)", took);
                 OK(r == 1 && ctl_calls == 1 && lf_told == 1 && (lf_events & EV_ERROR) && took < 0.25, name);
             }
+            took = 0.;
+            r = fallback_leg(1, 1, &took, &handed, "started again");
+            if (r == -1 && !aio_offered())
+                SKIP("linux aio: the EINVAL fallback started again", "the kernel no longer grants a linux aio loop: its io_setup quota was taken meanwhile");
+            else {
+                expected += 1;
+                snprintf(name, sizeof name, "linux aio: killed there and started again by its callback, it is asked for again -- epoll asked twice -- and told again at the next pass (%.3f s, QB-1283)", took);
+                OK(r == 1 && ctl_calls == 2 && lf_told == 2 && (lf_events & EV_ERROR) && took < 0.25, name);
+            }
+        }
+    }
+
+    {
+        double took = 0.;
+        char   name[240];
+        r = restart_after_kill(1, &took);
+        if (r < 0 && !(ev_supported_backends() & EVBACKEND_EPOLL))
+            SKIP("epoll: a killed watcher started again", "epoll is not compiled in");
+        else if (r < 0) {
+            expected += 1;
+            OK(0, "epoll: a killed watcher started again: no epoll loop or no pipe, where epoll is compiled in");
+        } else {
+            expected += 2;
+            snprintf(name, sizeof name, "epoll: a killed watcher its callback starts again on a descriptor still refused is killed and told again at the next pass (%.3f s, QB-1283)", took);
+            OK(ra_errors == 2 && took < 0.25, name);
+            took = 0.;
+            r = restart_after_kill(0, &took);
+            snprintf(name, sizeof name, "epoll: started again once its descriptor is no longer refused, it is watched: a byte on the pipe reaches it (%.3f s, QB-1283)", took);
+            OK(r == 1 && ra_errors == 1 && ra_reads == 1 && took < 0.25, name);
         }
     }
 

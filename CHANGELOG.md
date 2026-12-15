@@ -154,6 +154,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   handler returns at 1.4 s: the 2 s timer is where it was, 0.6 s left (handed the sleep as it was asked for, the loop
   moved it 2.0 s away again). On Windows the pass ends at its timer too since wepoll's own wait ends at its deadline
   (the wepoll entry below): before, the call that wait makes could return before its time-out, and the pass with it.
+- **A pass that begins past its io collect interval moves no timer (qb Huly QB-1283).** When more than the interval has
+  passed since the loop last took its time -- callbacks that ran long --, `ev_run` takes no sleep, and the sleep not
+  taken was left as computed: under 0, by what the pass began late. Added to the wait, it made the block the loop's time
+  update is given SHORTER than the wait made. A loop with a monotonic clock never reads that block. One built without
+  (`EV_USE_MONOTONIC 0`, as an embedder may build it) tells a pass that took long from a wall clock that jumped by it: a
+  pass that began more than a second past the interval read its own wait as a jump, moved every timer by it, and left
+  the timer due at the end of that wait unfired -- 0.7 s late for a 2 s timer, a 0.15 s interval and 1.3 s spent before
+  the pass. Upstream libev's, in the block the entry above rewrote. A sleep not taken is now none. `test-wallclock`
+  holds it: the timer fires at its own time.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

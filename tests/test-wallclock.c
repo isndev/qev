@@ -466,6 +466,67 @@ overrun_sleep_on(unsigned int flag, const char *backend) {
     ev_loop_destroy(l);
 }
 
+/* A sleep not taken (review 51 d2). Under an io collect interval of 0.15 s, a 2 s timer, and 1.3 s spent between the
+   loop's last look at the clock and the pass: the interval is long past, the pass takes no sleep and waits the 0.7 s
+   left to its timer, which fires. The sleep not taken was left as computed, 0.15 s less the 1.3 s: under 0, and added
+   to the wait it made the block time_update() got 0.45 s UNDER 0 -- the 0.7 s the wait took read as a clock that
+   jumped, every timer moved by it, and the one due unfired (upstream libev's). No signal here; a try witnesses when
+   the pass began before the timer was due, with a wait left to make -- a host that stalled 0.6 s more left none --,
+   three tries at most. The pass ends at its timer, 2 s after the loop's time was taken. */
+static void
+sleep_not_taken_on(unsigned int flag, const char *backend) {
+    char            name[400], last[96] = "";
+    ev_timer        t;
+    double          updated, began = 0., took = 0.;
+    int             tries;
+    struct timespec nap = {0, 10 * 1000 * 1000};
+    struct ev_loop *l   = ev_loop_new(flag | EVFLAG_NOENV);
+    snprintf(name, sizeof name, "%s: a pass that begins past its io collect interval", backend);
+    if (!l) {
+        SKIP(name, "the backend is not available on this host");
+        return;
+    }
+    if (ev_backend(l) != flag) {
+        OK(0, name);
+        ev_loop_destroy(l);
+        return;
+    }
+    ev_set_io_collect_interval(l, 0.15);
+    for (tries = 1; tries <= 3; ++tries) {
+        wc_fired = 0;
+        ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+        ev_now_update(l);
+        updated = monotonic();
+        ev_timer_init(&t, wc_timer_cb, 2., 0.);
+        ev_timer_start(l, &t);
+        while (monotonic() < updated + 1.3)
+            nanosleep(&nap, NULL);
+        began = monotonic();
+        ev_run(l, EVRUN_ONCE);
+        took = monotonic() - began;
+        ev_timer_stop(l, &t);
+        if (began - updated < 1.9)
+            break; /* a wait of 0.1 s and more was left to make: a witness */
+        snprintf(last, sizeof last, "%.3f s after the loop's time was taken, its 2 s timer due or nearly", began - updated);
+        printf("  NOTE  %s: try %d of 3: the pass began %s: no witness\n", backend, tries, last);
+    }
+    if (tries > 3) {
+        snprintf(name, sizeof name,
+                 "%s: a pass that begins past its io collect interval: the pass began with a wait left to make in one of 3 "
+                 "tries (the last %s)",
+                 backend, last);
+        OK(0, name);
+    } else {
+        snprintf(name, sizeof name,
+                 "%s: under an io collect interval of 0.15 s, a pass that begins %.3f s after the loop's time was taken "
+                 "takes no sleep, and its wait is no clock jump: it ends at its 2 s timer, which fires (the pass %.3f s, "
+                 "%.3f s in all)",
+                 backend, began - updated, took, began - updated + took);
+        OK(wc_fired == 1 && began - updated + took >= 1.98 && began - updated + took < 2.5, name);
+    }
+    ev_loop_destroy(l);
+}
+
 
 int
 main(void) {
@@ -478,6 +539,7 @@ main(void) {
         stepped_back_on(EVBACKEND_SELECT, "select", 1);
         before_the_epoch_on(EVBACKEND_SELECT, "select");
         overrun_sleep_on(EVBACKEND_SELECT, "select");
+        sleep_not_taken_on(EVBACKEND_SELECT, "select");
     } else
         OK(0, "select is compiled into this build (EV_USE_SELECT), and ev_supported_backends() names it");
 #else
@@ -490,6 +552,7 @@ main(void) {
         stepped_back_on(EVBACKEND_KQUEUE, "kqueue", 1);
         before_the_epoch_on(EVBACKEND_KQUEUE, "kqueue");
         overrun_sleep_on(EVBACKEND_KQUEUE, "kqueue");
+        sleep_not_taken_on(EVBACKEND_KQUEUE, "kqueue");
     }
 #if EV_USE_SELECT || EV_USE_KQUEUE
     /* the floor, said: this build has a backend to check, and a run in which no leg of it ran -- each one skipped, its

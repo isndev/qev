@@ -6,7 +6,8 @@
  *   never SINGLE_ISSUER, so a loop may move between threads between calls, as libev allows.
  * - No silent loss of SQEs when the submission ring is full: flush to the kernel, then retry.
  * - Correct iouring_to_submit accounting across enter / fd_event (no blanket zero at poll end).
- * - Blocking: poll(2) on the uring fd (aligned with timerfd absolute deadline when armed), EINTR-safe.
+ * - Blocking: poll(2) on the ring fd for the pass's own deadline (the timerfd, absolute, its precise wake -- with a
+ *   monotonic clock; without one poll(2)'s timeout, to the millisecond), EINTR-safe.
  * - mmap: MAP_POPULATE first, fallback without; EINTR retry; total ring size bounds + overflow checks.
  * - Memory fences on SQ tail, CQ head/tail visibility; POLL_ADD one-shot re-arm via fd_change like linuxaio.
  * - CQEs: a stale generation is ignored; a current poll that ended without an event (res 0,
@@ -386,6 +387,20 @@ iouring_cq_drain(EV_P_ int *tfd_fired) {
     return told;
 }
 
+/* Whether the deadline timerfd runs on the loop's clock (qb Huly QB-1283, review 52 m2). It is created on
+ * EV_MONOTONIC_CLOCK and armed ABSOLUTE with the loop's time, which is that clock's only when the loop has it -- built
+ * with EV_USE_MONOTONIC and clock_gettime() answering. Without it the loop's clock is the wall clock, a deadline of
+ * the wall clock is decades ahead of the monotonic one, and the timerfd never fired: it is not armed then, and
+ * poll(2)'s timeout is the wake, rounded up to the millisecond. */
+inline_size int
+iouring_tfd_on_loop_clock(void) {
+#if EV_USE_MONOTONIC
+    return EV_WAKE_LOAD(&have_monotonic) != 0;
+#else
+    return 0;
+#endif
+}
+
 static void
 iouring_poll(EV_P_ ev_tstamp timeout) {
     /* qev (Huly QB-81): arm the timerfd ONLY when this poll will sleep. The timerfd is the
@@ -418,7 +433,7 @@ iouring_poll(EV_P_ ev_tstamp timeout) {
         if (ecb_expect_false(io_blocktime))
             now = tfd_to - timeout; /* the clock wait_deadline() read as this wait begins */
 
-        if (tfd_to < iouring_tfd_to) {
+        if (tfd_to < iouring_tfd_to && ecb_expect_true(iouring_tfd_on_loop_clock())) {
             struct itimerspec its;
             iouring_tfd_to = tfd_to;
             EV_TS_SET(its.it_interval, 0.);
@@ -482,6 +497,13 @@ again:
                 }
                 break;
             }
+            /* none ready at its timeout -- one capped at INT_MAX ms is not the deadline's, and one of -1 never ends:
+               the wait is over, no time left (review 53 m3). Written into `timeout`, where the block after the drains
+               finds none and ends the pass; the test that enters that block is round 53's, so a non-blocking pass
+               runs round 53's code. A flag of its own, `blocking` cleared here, or that test reading `timeout` each
+               cost clang 19's NOWAIT pass about 0.3 ns (measured in an alignment family, round 54). */
+            if (ret == 0 && pms >= 0 && pms < INT_MAX)
+                timeout = EV_TS_CONST(0.);
         }
     }
 
@@ -514,7 +536,20 @@ again:
         told += iouring_cq_drain(EV_A_ & tfd_fired);
     }
 
+    /* A poll(2) that slept its whole timeout ends the wait (it left `timeout` none: no time left below), as select's,
+       kqueue's, linux aio's and epoll's own timeouts end theirs (qb Huly QB-1283, review 53 m3): rounded up to the
+       millisecond from this pass's deadline, it measured the whole wait on the kernel's monotonic clock. With a
+       monotonic loop clock the time left there is none anyway. Without one the loop's clock is the wall clock -- the
+       timerfd is not armed, and poll(2)'s timeout is the wake --, and one stepped back under the wait read as a whole
+       wait more: the pass doubled. */
     if (blocking && told == 0) {
+        /* woken by what changes nothing -- the CQ held it before the sleep, or it ended the sleep --, by the timerfd,
+           or by poll(2)'s timeout, which left `timeout` none and so no time: the time left to this pass's own deadline
+           decides. The timerfd's expiry leaves none when it was armed for that deadline; armed for an earlier pass's,
+           it leaves the rest. Never more than the whole wait (wait_left(), as select, kqueue and linux aio; review 52
+           m2): a wall clock stepped back before such a wake left more than the whole wait -- the wait made again
+           lasted the step. The step is absorbed once, the deadline moved to the whole wait from now: the pass ends at
+           most one whole wait past the wake that saw it. */
         ev_tstamp left = EV_TS_CONST(0.);
 
         if (timeout > 0.) {
@@ -623,7 +658,9 @@ iouring_init(EV_P_ int flags) {
     iouring_cq_ring_mask = (unsigned *) (void *) ((char *) iouring_cq_ring + p.cq_off.ring_mask);
     iouring_cq_cqes      = p.cq_off.cqes;
 
-    /* the clock get_clock reads (EV_MONOTONIC_CLOCK): the timerfd is armed ABSOLUTE on mn_now */
+    /* EV_MONOTONIC_CLOCK, the clock get_clock() reads when the loop has it: the timerfd is armed ABSOLUTE on the loop's
+       time, and only then (iouring_tfd_on_loop_clock(): built without a monotonic clock, or refused one at run time,
+       the loop reads the wall clock, and poll(2)'s timeout is the wake -- qb Huly QB-1283, review 52 m2) */
     iouring_tfd = timerfd_create(EV_MONOTONIC_CLOCK, TFD_NONBLOCK | TFD_CLOEXEC);
     if (iouring_tfd < 0) {
         munmap(iouring_sq_ring, iouring_sq_ring_size);

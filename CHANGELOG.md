@@ -246,6 +246,27 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   five times --; a pass its timerfd ends reads the clock once more. `test-loops` holds it on two legs, each on a thread
   of its own: a first pass with a 0.10 s timer ended by a pipe's byte, both stopped, then a pass with a 0.4 s timer --
   which ended at 0.10 s, and at once when 0.15 s were spent between the two.
+- **io_uring built without a monotonic clock: poll(2)'s timeout ends the wait, and a wait made again is never more
+  than the whole wait (qb Huly QB-1283).** The deadline timerfd runs on `CLOCK_MONOTONIC` and was armed absolute with
+  the loop's time, which in a build without a monotonic clock (`EV_USE_MONOTONIC 0`, or a kernel that refuses one) is
+  the wall clock -- decades ahead of the monotonic clock: it never fired, and poll(2)'s timeout was the only wake. A
+  wall clock stepped back under that wait left more than the whole wait to the deadline, and the wait made again after
+  the timeout lasted the step: a 0.4 s timer and a 5 s step back made a pass of about 5.4 s. A poll(2) that slept its
+  timeout out now ends the wait, as select's, kqueue's, linux aio's and epoll's own timeouts end theirs: rounded up to
+  the millisecond from the pass's deadline, it measured the whole wait on the kernel's monotonic clock (with a
+  monotonic loop clock nothing changes: the time left there is none -- a probe counted 1159 such polls in qb's loop
+  tests, the timerfd left unarmed to make them: 0 s left in each). The wait is made again only after completions that
+  change nothing, bounded as select's, kqueue's and linux aio's waits made again are (`wait_left()`: never more than
+  the whole wait, a step back absorbed once) -- bounded alone, after poll(2)'s timeout, it was a whole wait more, the
+  pass 0.8 s. The timerfd is armed only when the loop's clock is its own -- in a build without one poll(2)'s timeout is
+  the wake, to the millisecond, as it already was in effect, less a `timerfd_settime()` for nothing (measured on Linux
+  6.6, 300 timers of 60 ms and a fraction, three times in each of two sessions: 0.73 to 0.77 ms late at the median and
+  1.15 to 1.17 ms at the ninth decile, against 0.23 to 0.29 ms and 0.31 to 0.41 ms in a build with a monotonic clock,
+  its timerfd armed). `test-wallclock` holds both, each on a thread of its own: the clock stepped back by another
+  thread 0.1 s into the wait (a signal ends the pass on this backend) -- the pass ends at its 0.4 s, as select's,
+  epoll's and linux aio's do --, and stepped back as the pass submits a stopped watcher's removal, whose completions
+  change nothing -- the wait made again ends the pass at its 0.4 s. Every qb build has a monotonic clock: this is an
+  embedder's build.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

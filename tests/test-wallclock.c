@@ -77,6 +77,10 @@ qev_test_gettimeofday(struct timeval *tv, void *tz) {
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 static int checks, failures, skips;
 static void
@@ -527,6 +531,210 @@ sleep_not_taken_on(unsigned int flag, const char *backend) {
     ev_loop_destroy(l);
 }
 
+#ifdef __linux__
+/* The wall clock stepped five seconds back 0.1 s into the wait of a pass with a 0.4 s timer, by ANOTHER thread -- a
+   signal would end the pass on epoll, linux aio and io_uring, as an interrupted wait does there. io_uring's wait is
+   poll(2) on the ring, and in this build its timeout is the wake: the deadline timerfd runs on the monotonic clock and
+   the loop's time here is the wall clock, so it is not armed. A poll that slept its timeout out ends the wait, as the
+   timeouts of select's, epoll's and linux aio's waits end theirs -- the leg's controls --, and the pass ends at 0.4 s.
+   Made again after that poll, for what the stepped clock seemed to leave, the wait was a whole wait more, the pass
+   0.8 s (review 53 m3); with no ceiling on it, the step more, 5.4 s (review 52 m2). A try witnesses when the step
+   landed inside the first wait -- after the try's first release, before 0.39 s --, three tries at most. io_uring's leg
+   runs on a thread of its own, as test-loops runs every io_uring leg: a ring's teardown queues work on each thread that
+   used it, and that work interrupts the thread's next waits. */
+struct wc_stepper {
+    double at;     /* when to step the clock back, on CLOCK_MONOTONIC */
+    double landed; /* when it did: read once the thread is joined */
+};
+static void *
+wc_step_at(void *p) {
+    struct wc_stepper *s   = (struct wc_stepper *) p;
+    struct timespec    nap = {0, 1000 * 1000};
+    while (monotonic() < s->at)
+        nanosleep(&nap, NULL);
+    s->landed = monotonic();
+    __atomic_store_n(&wc_stepped, 1, __ATOMIC_RELAXED);
+    return NULL;
+}
+static void
+stepped_back_by_a_thread_on(unsigned int flag, const char *backend) {
+    char              name[400], last[112] = "";
+    ev_timer          t;
+    pthread_t         stepper;
+    struct wc_stepper s;
+    double            began, took = 0., landed = -1., waited = -1.;
+    int               tries;
+    struct ev_loop   *l = ev_loop_new(flag | EVFLAG_NOENV);
+    snprintf(name, sizeof name, "%s: the wall clock stepped back by another thread while the pass waits", backend);
+    if (!l) {
+        SKIP(name, "the backend is not available on this host");
+        return;
+    }
+    if (ev_backend(l) != flag) {
+        OK(0, name);
+        ev_loop_destroy(l);
+        return;
+    }
+    ev_set_loop_release_cb(l, wc_on_release, 0);
+    for (tries = 1; tries <= 3; ++tries) {
+        __atomic_store_n(&wc_stepped, 0, __ATOMIC_RELAXED); /* the loop catching up in its start-up pass */
+        ev_run(l, EVRUN_NOWAIT);                           /* the loop's own start-up done before the pass measured */
+        ev_now_update(l);
+        ev_timer_init(&t, wc_timer_cb, 0.4, 0.);
+        ev_timer_start(l, &t);
+        wc_released = -1.;
+        began       = monotonic();
+        s.at        = began + 0.1;
+        s.landed    = -1.;
+        if (pthread_create(&stepper, NULL, wc_step_at, &s) != 0) {
+            ev_timer_stop(l, &t);
+            snprintf(last, sizeof last, "nowhere: no thread could be made to step it");
+            printf("  NOTE  %s: try %d of 3: the step landed %s: no witness\n", backend, tries, last);
+            continue;
+        }
+        ev_run(l, EVRUN_ONCE);
+        took = monotonic() - began;
+        pthread_join(stepper, NULL);
+        ev_timer_stop(l, &t);
+        landed = s.landed - began;
+        waited = wc_released < 0. ? -1. : wc_released - began;
+        if (waited < 0.)
+            snprintf(last, sizeof last, "at %.3f s, the pass making no wait (the pass %.3f s)", landed, took);
+        else if (s.landed < wc_released)
+            snprintf(last, sizeof last, "at %.3f s, before the wait began at %.3f s", landed, waited);
+        else if (landed >= 0.39)
+            snprintf(last, sizeof last, "at %.3f s, not before 0.39 s", landed);
+        else
+            break; /* inside the first wait: a witness */
+        printf("  NOTE  %s: try %d of 3: the step landed %s: no witness\n", backend, tries, last);
+    }
+    if (tries > 3) {
+        snprintf(name, sizeof name,
+                 "%s: the wall clock stepped back by another thread while the pass waits: the step landed inside the wait in "
+                 "one of 3 tries (the last %s)",
+                 backend, last);
+        OK(0, name);
+    } else {
+        snprintf(name, sizeof name,
+                 "%s: the wall clock stepped 5 s back by another thread while the pass waits (no signal): the wait's own "
+                 "timeout ends it, never a whole wait more (%.3f s, the step at %.3f s)",
+                 backend, took, landed);
+        OK(took >= 0.39 && took < 0.6, name);
+    }
+    ev_loop_destroy(l);
+    __atomic_store_n(&wc_stepped, 0, __ATOMIC_RELAXED);
+}
+
+#if EV_USE_IOURING
+/* io_uring, the wait made again (review 52 m2): completions that change nothing -- a stopped watcher's POLL_REMOVE and
+   the poll it cancelled, posted as the remove is submitted -- leave the wait to be made again for the time left to the
+   pass's deadline, never more than the whole wait. The wall clock stepped five seconds back as the pass submits that
+   remove, at the pass's first release, from the loop's own thread: the stepped clock leaves ~5.4 s of a 0.4 s wait,
+   the step is absorbed, and the pass ends at its 0.4 s; with no ceiling the wait made again lasted the step, ~5.4 s. A
+   try witnesses when the step landed at the pass's first release and a wait followed it -- two releases at least, the
+   submit's and the poll's --, three tries at most. */
+static int wc_step_at_release; /* armed: the next release steps the wall clock back */
+static int wc_releases;        /* the releases of the pass measured */
+static void
+wc_on_release_step(struct ev_loop *l) {
+    (void) l;
+    ++wc_releases;
+    if (wc_step_at_release) {
+        wc_step_at_release = 0;
+        __atomic_store_n(&wc_stepped, 1, __ATOMIC_RELAXED);
+        wc_released = monotonic();
+    }
+}
+static void
+wc_io_cb(struct ev_loop *l, ev_io *w, int r) {
+    (void) l;
+    (void) w;
+    (void) r;
+}
+static void
+stepped_back_at_a_removal_on(unsigned int flag, const char *backend) {
+    char            name[400], last[112] = "";
+    ev_timer        t;
+    ev_io           w;
+    int             fds[2];
+    double          began, took = 0., stepped = -1.;
+    int             tries;
+    struct ev_loop *l = ev_loop_new(flag | EVFLAG_NOENV);
+    snprintf(name, sizeof name, "%s: the wall clock stepped back as the pass submits a watcher's removal", backend);
+    if (!l) {
+        SKIP(name, "the backend is not available on this host");
+        return;
+    }
+    if (ev_backend(l) != flag) {
+        OK(0, name);
+        ev_loop_destroy(l);
+        return;
+    }
+    if (pipe(fds) != 0) {
+        SKIP(name, "pipe()");
+        ev_loop_destroy(l);
+        return;
+    }
+    ev_set_loop_release_cb(l, wc_on_release_step, 0);
+    for (tries = 1; tries <= 3; ++tries) {
+        __atomic_store_n(&wc_stepped, 0, __ATOMIC_RELAXED); /* the loop catching up in its start-up pass */
+        ev_run(l, EVRUN_NOWAIT);                           /* the loop's own start-up done before the pass measured */
+        ev_io_init(&w, wc_io_cb, fds[0], EV_READ);
+        ev_io_start(l, &w);
+        ev_run(l, EVRUN_NOWAIT); /* its poll submitted: nothing to read */
+        ev_io_stop(l, &w);       /* the remove is the next pass's first submit */
+        ev_now_update(l);
+        ev_timer_init(&t, wc_timer_cb, 0.4, 0.);
+        ev_timer_start(l, &t);
+        wc_releases        = 0;
+        wc_released        = -1.;
+        wc_step_at_release = 1;
+        began              = monotonic();
+        ev_run(l, EVRUN_ONCE);
+        took               = monotonic() - began;
+        wc_step_at_release = 0;
+        ev_timer_stop(l, &t);
+        stepped = wc_released < 0. ? -1. : wc_released - began;
+        if (stepped < 0.)
+            snprintf(last, sizeof last, "nowhere: the pass made no release (the pass %.3f s)", took);
+        else if (wc_releases < 2)
+            snprintf(last, sizeof last, "at %.3f s, and no wait followed it (the pass %.3f s)", stepped, took);
+        else
+            break; /* at the submit, a wait after it: a witness */
+        printf("  NOTE  %s: try %d of 3: the step landed %s: no witness\n", backend, tries, last);
+    }
+    if (tries > 3) {
+        snprintf(name, sizeof name,
+                 "%s: the wall clock stepped back as the pass submits a watcher's removal: the step landed at the submit, "
+                 "a wait after it, in one of 3 tries (the last %s)",
+                 backend, last);
+        OK(0, name);
+    } else {
+        snprintf(name, sizeof name,
+                 "%s: the wall clock stepped 5 s back as the pass submits a watcher's removal: the wait made again after "
+                 "what changes nothing is never more than the whole wait (%.3f s, %d releases, the step at %.3f s)",
+                 backend, took, wc_releases, stepped);
+        OK(took >= 0.39 && took < 0.6, name);
+    }
+    ev_set_loop_release_cb(l, 0, 0);
+    ev_loop_destroy(l);
+    close(fds[0]);
+    close(fds[1]);
+    __atomic_store_n(&wc_stepped, 0, __ATOMIC_RELAXED);
+}
+struct wc_leg {
+    unsigned int flag;
+    const char  *backend;
+};
+static void *
+wc_leg_main(void *p) {
+    struct wc_leg const *g = (struct wc_leg const *) p;
+    stepped_back_by_a_thread_on(g->flag, g->backend);
+    stepped_back_at_a_removal_on(g->flag, g->backend);
+    return NULL;
+}
+#endif
+#endif
 
 int
 main(void) {
@@ -554,6 +762,28 @@ main(void) {
         overrun_sleep_on(EVBACKEND_KQUEUE, "kqueue");
         sleep_not_taken_on(EVBACKEND_KQUEUE, "kqueue");
     }
+#ifdef __linux__
+    /* the controls of io_uring's stepped leg: their own timeout ends their wait (review 53 m3) */
+#if EV_USE_SELECT
+    if (have & EVBACKEND_SELECT)
+        stepped_back_by_a_thread_on(EVBACKEND_SELECT, "select");
+#endif
+    if (have & EVBACKEND_EPOLL)
+        stepped_back_by_a_thread_on(EVBACKEND_EPOLL, "epoll");
+    if (have & EVBACKEND_LINUXAIO)
+        stepped_back_by_a_thread_on(EVBACKEND_LINUXAIO, "linuxaio");
+#if EV_USE_IOURING
+    if (have & EVBACKEND_IOURING) { /* a ring: on a thread of its own */
+        struct wc_leg g = {EVBACKEND_IOURING, "iouring"};
+        pthread_t     leg;
+        if (pthread_create(&leg, NULL, wc_leg_main, &g) == 0)
+            pthread_join(leg, NULL);
+        else
+            OK(0, "iouring: the wall clock stepped back by another thread while the pass waits: a thread of its own was "
+                  "made");
+    }
+#endif
+#endif
 #if EV_USE_SELECT || EV_USE_KQUEUE
     /* the floor, said: this build has a backend to check, and a run in which no leg of it ran -- each one skipped, its
        loop refused -- measured nothing. It exited 1 on "0 run, 0 failed" and not a line more (review 50 d7). */

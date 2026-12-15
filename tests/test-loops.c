@@ -1053,8 +1053,42 @@ static void interrupted_wait_on(unsigned int flag, const char *backend, int ends
     sigaction(SIGALRM, &old, NULL);
 }
 #ifdef __linux__
+/* Under an io collect interval and with no signal at all, a pass ends at its timer: the wait that follows the sleep
+   must be armed against the clock read as it begins. The sleep is seen taken -- the first release at 0.14 s or later
+   --, or the leg proved nothing (review 50 m2: io_uring's absolute timerfd, the one backend whose wait is armed
+   absolute; Linux only, as io_uring is). */
+static void collect_interval_pass_on(unsigned int flag, const char *backend) {
+    char            name[400];
+    ev_timer        t;
+    ev_tstamp       began, took, waited;
+    struct ev_loop *l = ev_loop_new(flag | EVFLAG_NOENV);
+    if (!l) { snprintf(name, sizeof name, "%s: a pass under an io collect interval", backend); SKIP(name, "the backend is not available on this host"); return; }
+    if (ev_backend(l) != flag) {
+        snprintf(name, sizeof name, "%s: a pass under an io collect interval: the loop asked for this backend runs on it (%#x)", backend, ev_backend(l));
+        OK(0, name);
+        ev_loop_destroy(l);
+        return;
+    }
+    ev_set_loop_release_cb(l, iw_on_release, 0);
+    ev_set_io_collect_interval(l, 0.15);
+    ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+    iw_fired          = 0;
+    iw_released       = -1.;
+    iw_arm_at_release = 0;
+    ev_now_update(l);
+    ev_timer_init(&t, iw_timer_cb, 0.4, 0.); ev_timer_start(l, &t);
+    began = ev_clock_now();
+    ev_run(l, EVRUN_ONCE);
+    took = ev_clock_now() - began;
+    ev_timer_stop(l, &t);
+    waited = iw_released < 0. ? -1. : iw_released - began;
+    snprintf(name, sizeof name, "%s: under an io collect interval of 0.15 s and with no signal, the pass ends at its 0.4 s timer -- its wait is armed against the clock read as it begins, not the loop's time, which the sleep left behind (%.3f s, the wait from %.3f s)", backend, (double) took, (double) waited);
+    OK(waited >= 0.14 && took >= 0.39 && took < 0.6 && iw_fired == 1, name);
+    ev_loop_destroy(l);
+}
 struct iw_leg { unsigned int flag; const char *name; int ends_pass; };
 static void iw_leg_run(void *p) { struct iw_leg *g = (struct iw_leg *) p; interrupted_wait_on(g->flag, g->name, g->ends_pass, IW_PLAIN); }
+static void iw_collect_leg_run(void *p) { struct iw_leg *g = (struct iw_leg *) p; collect_interval_pass_on(g->flag, g->name); }
 #endif
 static void test_interrupted_wait(void) {
     static const struct { unsigned int flag; const char *name; int ends_pass; } all[] = {
@@ -1068,6 +1102,7 @@ static void test_interrupted_wait(void) {
             if (all[i].flag == EVBACKEND_IOURING) { /* a ring: on a thread of its own, SIGALRM reaching it there */
                 struct iw_leg g = { all[i].flag, all[i].name, all[i].ends_pass };
                 on_own_thread(iw_leg_run, &g, "iouring: a signal while the pass waits");
+                on_own_thread(iw_collect_leg_run, &g, "iouring: a pass under an io collect interval");
                 continue;
             }
 #endif
@@ -1075,6 +1110,8 @@ static void test_interrupted_wait(void) {
             if (!all[i].ends_pass) { /* select, kqueue: the retry with no time left, the io collect interval's legs */
                 interrupted_wait_on(all[i].flag, all[i].name, 0, IW_NONE_LEFT);
                 interrupted_wait_on(all[i].flag, all[i].name, 0, IW_COLLECT);
+                interrupted_wait_on(all[i].flag, all[i].name, 0, IW_SLEEP_CUT);
+                interrupted_wait_on(all[i].flag, all[i].name, 0, IW_SLEEP_OVERRUN);
             }
         }
 }

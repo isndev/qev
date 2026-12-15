@@ -131,6 +131,29 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   sleep short, whose wait began before 0.14 s; their signal is armed for 10 ms, that runner having delivered one armed
   for 50 ms at 0.107 to 0.126 s. `test-loops` writes its lines unbuffered: a check that aborts keeps every line
   printed before it.
+- **Under an io collect interval, a pass ends at its timer (qb Huly QB-1283).** `ev_set_io_collect_interval()` makes
+  `ev_run` sleep before it waits, and the wait that followed was the planned one less the sleep ASKED for, whatever the
+  sleep took. A signal that cut the sleep short ended the pass that much early, its timer unfired: an `EVRUN_ONCE`
+  caller got a pass that told nothing, a plain `ev_run` went round once more. A sleep that overran -- a signal handler
+  that ran long, a loaded host -- ended the pass that much late, and the timer with it. The wait that follows the sleep
+  is now what the clock leaves of the planned one: none left, no wait; under the backend's minimum, that minimum, as for
+  any wait; never more than the planned wait, on a loop whose clock is the wall clock and steps back during the sleep.
+  What an io collect interval's user sees changed: the pass ends at its timer in both cases; and a sleep a signal cut
+  short is still not made up -- the loop waits in its backend from there, so what became ready is reported from the
+  interruption on, where the pass used to return before its timer with nothing told. And the io_uring backend no longer
+  ends such a pass early with no signal at all: the timerfd its wait arms is absolute, and armed for the loop's time
+  plus the wait -- the loop's time left where it was by the sleep -- it expired the sleep's length before the wait's
+  end, its completion ending the pass with its timer unfired (at 0.25 s for a 0.4 s timer under a 0.15 s interval); it
+  is armed for `wait_deadline()`'s. `test-loops` holds the three on a 0.4 s timer under a 0.15 s interval: a signal that
+  cuts the sleep short (the pass ended at 0.26 s), one whose handler returns 0.20 s after the sleep was to end (0.60 s),
+  and io_uring's pass with no signal (0.25 s); `test-wallclock` holds the wall clock stepped back in the sleep, the wait
+  that follows being the planned one and no more (the step long, 5.4 s, with a floor alone on what the clock leaves).
+  And what `ev_run` hands its time update after such a pass is the block it PLANNED, whatever the sleep and the wait
+  each took: a loop built without a monotonic clock tells a pass that took long from a wall clock that jumped by that
+  block, and a sleep that overran it by more than a second is no jump -- `test-wallclock`, a signal in the sleep whose
+  handler returns at 1.4 s: the 2 s timer is where it was, 0.6 s left (handed the sleep as it was asked for, the loop
+  moved it 2.0 s away again). On Windows the pass ends at its timer too since wepoll's own wait ends at its deadline
+  (the wepoll entry below): before, the call that wait makes could return before its time-out, and the pass with it.
 - **A watcher stopped after its loop was destroyed no longer reads and writes freed memory (Huly QB-1246).**
   `ev_timer_stop`, `ev_io_stop` and their siblings test `ev_is_active` and then touch the loop -- its timer heap, its
   fd lists, its counters -- and a watcher left started on a destroyed loop still read active. AddressSanitizer

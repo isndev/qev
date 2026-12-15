@@ -5087,8 +5087,21 @@ ev_run(EV_P_ int flags) {
                         sleeptime = waittime - backend_mintime;
 
                     if (ecb_expect_true(sleeptime > EV_TS_CONST(0.))) {
+                        /* qev (qb Huly QB-1283, review 50 d2): the wait that follows the sleep is what the clock
+                         * leaves of the planned one. The sleep ASKED for was subtracted, whatever it took: one a
+                         * signal cut short ended the pass that much early, its timer unfired, and one that overran
+                         * ended it that much late. None left, no wait; under the backend's minimum, that minimum, as
+                         * above; never more than the planned wait (wait_left(): a wall clock stepped back). */
+                        ev_tstamp const planned = waittime;
+                        ev_tstamp       end     = mn_now + planned;
+
                         ev_sleep(sleeptime);
-                        waittime -= sleeptime;
+                        waittime = wait_left(&end, planned);
+
+                        if (ecb_expect_false(waittime < backend_mintime))
+                            waittime = waittime <= EV_TS_CONST(0.) ? EV_TS_CONST(0.) : backend_mintime;
+
+                        sleeptime = planned - waittime; /* with waittime, the planned block: time_update's below */
                     }
                 }
             }

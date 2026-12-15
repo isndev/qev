@@ -119,6 +119,16 @@ wc_on_alarm_plain(int s) {
     if (wc_at < 0.)
         wc_at = monotonic();
 }
+/* one signal whose handler returns only at wc_burn_until, on CLOCK_MONOTONIC: the sleep it lands in overruns */
+static volatile double wc_burn_until;
+static void
+wc_on_alarm_late(int s) {
+    (void) s;
+    if (wc_at < 0.)
+        wc_at = monotonic();
+    while (monotonic() < wc_burn_until)
+        ;
+}
 /* the loop's release callback: run before the backend's blocking calls -- right before each select(), once per round
    before kqueue's kevent() and its retries --, the first of a try as its wait begins */
 static void
@@ -347,6 +357,115 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
     wc_shift = 0;
 }
 
+/* A sleep that overran (review 51 d1). Under an io collect interval of 0.15 s, a 2 s timer: ev_run plans its block --
+   MAX_BLOCKTIME, 0.743 s, the timer being further --, sleeps the interval first, then waits what the clock leaves of
+   the plan. One signal 10 ms into the sleep, whose handler returns at 1.4 s: nothing is left to wait, the pass ends
+   there, and what it hands time_update() is the PLANNED block, 0.743 s, whatever the sleep and the wait each took --
+   1.4 s against that plus MIN_TIMEJUMP is a pass that took long, and the timer is where it was: 0.6 s left. Handed the
+   sleep as it was ASKED for and the wait made after it, 0.15 s and none, time_update() reads a clock that jumped and
+   moves every timer by the 1.4 s: this one is 2.0 s away again.
+   A try witnesses when its signal landed and the pass made NO wait -- the sleep it cut outlasted the plan: one that
+   landed after the sleep interrupted a wait, and one that landed before the pass read its clock (a host that stalled
+   10 ms there) left the pass a wait to make -- and the pass ended before 1.7 s: past the planned block and
+   MIN_TIMEJUMP, 1.743 s, a correct loop reads a jump, and a host that stalled 0.35 s between the handler's return and
+   the loop's look at its clock gets there (review 52 d5). Three tries at most, none witnessing a failure. */
+static void
+overrun_sleep_on(unsigned int flag, const char *backend) {
+    char             name[400], last[112] = "";
+    struct sigaction sa, old;
+    struct itimerval it, off;
+    sigset_t         alarm, mask;
+    ev_timer         t;
+    double           began, took = 0., landed = -1., waited = -1., left = -1.;
+    int              tries;
+    struct ev_loop  *l = ev_loop_new(flag | EVFLAG_NOENV);
+    snprintf(name, sizeof name, "%s: an io collect interval's sleep that overran the planned block", backend);
+    if (!l) {
+        SKIP(name, "the backend is not available on this host");
+        return;
+    }
+    if (ev_backend(l) != flag) {
+        OK(0, name);
+        ev_loop_destroy(l);
+        return;
+    }
+    ev_set_loop_release_cb(l, wc_on_release, 0);
+    /* the release callback is this leg's witness that a pass made NO wait: seen to run first, on a wait of 1 ms */
+    wc_released = -1.;
+    ev_timer_init(&t, wc_timer_cb, 0.001, 0.);
+    ev_timer_start(l, &t);
+    ev_run(l, EVRUN_ONCE);
+    ev_timer_stop(l, &t);
+    if (wc_released < 0.) {
+        snprintf(name, sizeof name,
+                 "%s: an io collect interval's sleep that overran the planned block: the loop's release callback runs as a "
+                 "wait begins (it did not: this leg cannot tell a pass that made no wait)",
+                 backend);
+        OK(0, name);
+        ev_loop_destroy(l);
+        return;
+    }
+    ev_set_io_collect_interval(l, 0.15);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = wc_on_alarm_late;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART: the sleep is cut short */
+    sigaction(SIGALRM, &sa, &old);
+    sigemptyset(&alarm);
+    sigaddset(&alarm, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alarm, &mask);
+    memset(&it, 0, sizeof it);
+    memset(&off, 0, sizeof off);
+    it.it_value.tv_usec = 10000; /* once, 10 ms into the 0.15 s sleep: a host 100 ms late still lands it there */
+    for (tries = 1; tries <= 3; ++tries) {
+        wc_at    = -1.;
+        wc_fired = 0;
+        ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+        ev_now_update(l);
+        ev_timer_init(&t, wc_timer_cb, 2., 0.);
+        ev_timer_start(l, &t);
+        wc_released   = -1.;
+        began         = monotonic();
+        wc_burn_until = began + 1.4;
+        setitimer(ITIMER_REAL, &it, NULL);
+        ev_run(l, EVRUN_ONCE);
+        took = monotonic() - began;
+        setitimer(ITIMER_REAL, &off, NULL);
+        left = ev_timer_remaining(l, &t);
+        ev_timer_stop(l, &t);
+        landed = wc_at < 0. ? -1. : wc_at - began;
+        waited = wc_released < 0. ? -1. : wc_released - began;
+        if (landed < 0.)
+            snprintf(last, sizeof last, "never, the pass %.3f s", took);
+        else if (waited >= 0.)
+            snprintf(last, sizeof last, "at %.3f s, the pass making a wait from %.3f s: not a sleep that outlasted the plan", landed,
+                     waited);
+        else if (took >= 1.7)
+            snprintf(last, sizeof last, "at %.3f s, the pass %.3f s: the host stalled after the handler, past what is no jump", landed,
+                     took);
+        else
+            break; /* in the sleep, which outlasted the planned block: a witness */
+        printf("  NOTE  %s: try %d of 3: the signal landed %s: no witness\n", backend, tries, last);
+    }
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    sigaction(SIGALRM, &old, NULL);
+    if (tries > 3) {
+        snprintf(name, sizeof name,
+                 "%s: an io collect interval's sleep that overran the planned block: the signal landed inside the sleep in one "
+                 "of 3 tries (the last %s)",
+                 backend, last);
+        OK(0, name);
+    } else {
+        snprintf(name, sizeof name,
+                 "%s: under an io collect interval of 0.15 s, a sleep that overran the planned block by more than a second -- "
+                 "a signal in it whose handler returns at 1.4 s -- is no clock jump: the 2 s timer is where it was, unfired, "
+                 "%.3f s left (the pass %.3f s, the signal at %.3f s)",
+                 backend, left, took, landed);
+        OK(wc_fired == 0 && left > 0.1 && left < 1., name);
+    }
+    ev_loop_destroy(l);
+}
+
 
 int
 main(void) {
@@ -356,7 +475,9 @@ main(void) {
 #if EV_USE_SELECT
     if (have & EVBACKEND_SELECT) {
         stepped_back_on(EVBACKEND_SELECT, "select", 0);
+        stepped_back_on(EVBACKEND_SELECT, "select", 1);
         before_the_epoch_on(EVBACKEND_SELECT, "select");
+        overrun_sleep_on(EVBACKEND_SELECT, "select");
     } else
         OK(0, "select is compiled into this build (EV_USE_SELECT), and ev_supported_backends() names it");
 #else
@@ -366,7 +487,9 @@ main(void) {
 #endif
     if (have & EVBACKEND_KQUEUE) {
         stepped_back_on(EVBACKEND_KQUEUE, "kqueue", 0);
+        stepped_back_on(EVBACKEND_KQUEUE, "kqueue", 1);
         before_the_epoch_on(EVBACKEND_KQUEUE, "kqueue");
+        overrun_sleep_on(EVBACKEND_KQUEUE, "kqueue");
     }
 #if EV_USE_SELECT || EV_USE_KQUEUE
     /* the floor, said: this build has a backend to check, and a run in which no leg of it ran -- each one skipped, its

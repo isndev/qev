@@ -377,8 +377,10 @@ iouring_poll(EV_P_ ev_tstamp timeout) {
      * next pass armed "now" again -- three syscalls per cycle, ~300k cycles/s, a quiet-socket
      * pass measured at 1345 ns against epoll's 28.5 (47x), whatever the poll cadence. Upstream
      * libev carries the same `>=`; nobody drives it at millions of NOWAIT passes a second. */
+    ev_tstamp tfd_to    = 0.;     /* this pass's own deadline, when its wait has one (timeout > 0.) */
+
     if (timeout > 0.) {
-        ev_tstamp tfd_to = mn_now + timeout;
+        tfd_to = wait_deadline(EV_A_ timeout);
 
         if (tfd_to < iouring_tfd_to) {
             struct itimerspec its;

@@ -3,10 +3,15 @@
 # that did not happen. A backend the host refused reads `per-backend-smoke|-|backend <name> refused by this host`, a
 # cell that reported SKIP `<cell>|-|cell skipped: <its reason>`. Change it only from a run of the row itself.
 # Both CTest runs of the job, the static build's and the shared library's, as windows-static and windows-shared.
-# The POSIX-only cases of the loop and watcher suites
+# The POSIX-only cases of the loop and watcher suites (the watcher suite names its five in one line), and the
+# embed watcher this platform cannot embed
+windows-static|cxx|ev::embed::start (loop) (QB-313) (embed watchers compiled out, or not embeddable on this platform)
 windows-static|loops|cross-thread ev_async_send (POSIX threads only in this test)
 windows-static|loops|real fork + ev_loop_fork (POSIX-only in this test)
-windows-static|watchers|child (EV_CHILD_ENABLE is 0 in this build)
+windows-static|loops|signal delivery into a NOWAIT-only loop (POSIX signals with EV_SIGNAL_ENABLE only)
+windows-static|watchers|io/signal/child/stat/embed (POSIX-only in this test)
+windows-shared|cxx|ev::embed::start (loop) (QB-313) (embed watchers compiled out, or not embeddable on this platform)
 windows-shared|loops|cross-thread ev_async_send (POSIX threads only in this test)
 windows-shared|loops|real fork + ev_loop_fork (POSIX-only in this test)
-windows-shared|watchers|child (EV_CHILD_ENABLE is 0 in this build)
+windows-shared|loops|signal delivery into a NOWAIT-only loop (POSIX signals with EV_SIGNAL_ENABLE only)
+windows-shared|watchers|io/signal/child/stat/embed (POSIX-only in this test)

@@ -8,6 +8,8 @@
 #   skip-list.sh ctest <cell> <LastTest.log>...  every suite's summary line (SUITE|...) and every SKIP line
 #                                                (NOTRUN|<cell>|<suite>|<name> (<reason>)) of CTest's own record of
 #                                                each test's output, the suite named by CTest's "Testing:" line
+#                                                (a record that holds no test is a NOTRUN line of its own:
+#                                                CTest rewrites its record on every invocation, `-N` included)
 #   skip-list.sh suite <cell> <suite> <log>      the same for one suite's output, run without CTest
 #   skip-list.sh compare <row> <file>...         the NOTRUN lines of the files against .github/ci/skips/<row>.txt,
 #                                                exactly and both ways: a line not on the list fails, and so does a
@@ -27,9 +29,10 @@ case "${1:-}" in
     for log in "$@"; do
       [ -f "$log" ] || { printf 'NOTRUN|%s|-|no CTest record at %s\n' "$cell" "$log"; continue; }
       awk -v cell="$cell" '
-        /^[0-9]+\/[0-9]+ Testing: / { suite = $3 }
+        /^[0-9]+\/[0-9]+ Testing: / { suite = $3; ++tests }
         /^== [A-Za-z0-9_-]+: / { printf "SUITE|%s|%s|%s\n", cell, suite, $0 }
         /^  SKIP  / { line = $0; sub(/^  SKIP  /, "", line); sub(/\r$/, "", line); printf "NOTRUN|%s|%s|%s\n", cell, suite, line }
+        END { if (!tests) printf "NOTRUN|%s|-|no test in the CTest record at %s\n", cell, FILENAME }
       ' "$log"
     done ;;
   suite)

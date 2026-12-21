@@ -21,6 +21,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Changed
 
+- **Updating the events watched on a descriptor takes a shorter path (Huly QB-1284).** When there is room in
+  the change list, the loop appends the descriptor directly. Only a full list takes the separate allocation path.
+  Watcher masks, pending events and the backend update order stay the same.
+
 - **`ev_loop_destroy` detaches every watcher still started on the loop or pending in it (Huly QB-1246).** Each is
   left inactive and not pending, the state its `ev_TYPE_stop` leaves, and no callback is invoked for it; the cleanup
   watchers still run first. `ev_is_active` and `ev_is_pending` then return false, a stop that comes after the loop

@@ -14,55 +14,312 @@
 #   skip-list.sh compare <row> <file>...         the NOTRUN lines of the files against .github/ci/skips/<row>.txt,
 #                                                exactly and both ways: a line not on the list fails, and so does a
 #                                                listed line that did not happen; prints one RESULT line, exit 1 on
-#                                                a difference or a missing list
+#                                                a difference, a MISCOUNT line, a file it cannot read, no suite
+#                                                read at all or a missing list
+#   skip-list.sh self-test                       this script's own cases, each rule below planted and required
 #
 # A list holds one `<cell>|<suite>|<name> (<reason>)` a line (`#` comments and blank lines ignored), the case's name and
 # its reason both compared, never a count. A backend the host refused is `per-backend-smoke|-|backend <name> refused by
 # this host`, a cell that reported SKIP `<cell>|-|cell skipped: <its reason>`.
+#
+# The lines read are held against the suite's own count. A suite ends its output with one summary line,
+# `== <suite>: N run, N failed, N skipped ==` (a suite that cannot skip prints no third number: none skipped), and the
+# SKIP lines read above that line are as many as it says, or the suite's record gives a line
+# `MISCOUNT|<cell>|<suite>|<both numbers>`: a SKIP line written in another form (one blank, a tab, a prefix) is not
+# read as one, and an output cut before its summary holds no count to trust -- a record with no summary line, or with
+# SKIP lines behind its last one, is a MISCOUNT too. `compare` fails on every MISCOUNT line whatever the list holds
+# (a list names what did not run, never a disagreement), on a file named that is missing or cannot be read (what it
+# held was not compared), and when the files hold no summary line at all (no suite was read). Before it compares,
+# `compare` feeds the reader two outputs of its own, one whose count agrees and one whose count does not, and fails if
+# either is read otherwise: a reader that stopped counting cannot answer PASS.
+#
+# A line's CR is dropped wherever it is read (the Windows suites write CR LF: CTest's "Testing:" line, the SKIP lines,
+# the summary). CTest's record held a passed test's output whole, whatever `--test-output-size-passed` and
+# `--test-output-truncation` said: read on CTest 3.28.3 and 4.5.1 with 400 kB of output before a SKIP line (the limit
+# was seen to cut the file `--output-junit` writes, not Testing/Temporary/LastTest.log). A record cut all the same
+# does not pass: its summary gone, or its SKIP lines fewer than its summary says, it is a MISCOUNT. Under
+# `ctest -T Test` the record is LastTest_<tag>.log, and LastTest.log is the one of an earlier run.
 set -u
 export LC_ALL=C
 here=$(cd "$(dirname "$0")/.." && pwd)
+
+# The reader of both modes: stdin or the files named, `mode` ctest (the records of CTest's log, one a test) or suite
+# (one output, one record).
+reader() {
+  awk -v cell="$1" -v suite="$2" -v mode="$3" '
+    function miscount(words) { printf "MISCOUNT|%s|%s|%s\n", cell, suite, words }
+    function close_record() {
+      if (!inside) {
+        if (seen) miscount(seen " SKIP line(s) read outside every test of the record")
+      } else if (!summaries) {
+        miscount("no summary line in its output, " seen " SKIP line(s) read: the output is not the suite whole")
+      } else if (seen) {
+        miscount(seen " SKIP line(s) read behind its last summary line, which counts none of them")
+      }
+      seen = 0; summaries = 0
+    }
+    BEGIN { inside = (mode == "suite"); seen = 0; summaries = 0; tests = 0 }
+    { sub(/\r$/, "") }
+    mode == "ctest" && /^[0-9]+\/[0-9]+ Testing: / { close_record(); suite = $3; ++tests; inside = 1; next }
+    /^== [A-Za-z0-9_-]+: / { printf "SUITE|%s|%s|%s\n", cell, suite, $0 }
+    /^== [A-Za-z0-9_-]+: [0-9]+ run, [0-9]+ failed(, [0-9]+ skipped)? ==$/ {
+      said = 0
+      if (match($0, /, [0-9]+ skipped ==$/)) said = substr($0, RSTART + 2) + 0
+      if (said != seen) miscount("its summary says " said " skipped, " seen " SKIP line(s) read above it")
+      ++summaries; seen = 0
+    }
+    /^  SKIP  / { line = $0; sub(/^  SKIP  /, "", line); printf "NOTRUN|%s|%s|%s\n", cell, suite, line; ++seen }
+    END {
+      close_record()
+      if (mode == "ctest" && !tests) printf "NOTRUN|%s|-|no test in the CTest record at %s\n", cell, FILENAME
+    }
+  ' "${@:4}"
+}
+
+# The reader, live: an output whose count agrees gives no MISCOUNT line, one whose count does not gives one that names
+# both numbers. Prints what is wrong, nothing when both read as they must.
+live() {
+  local agrees differs
+  agrees=$(printf '  SKIP  a (why)\r\n  PASS  b\n== s: 1 run, 0 failed, 1 skipped ==\r\n' | reader c s suite)
+  differs=$(printf '  SKIP  a (why)\n SKIP  b (why)\n== s: 1 run, 0 failed, 2 skipped ==\n' | reader c s suite)
+  [ "$agrees" = "$(printf 'NOTRUN|c|s|a (why)\nSUITE|c|s|== s: 1 run, 0 failed, 1 skipped ==')" ] ||
+    printf 'an output whose count agrees was read as: %s' "$(printf '%s' "$agrees" | tr '\n' ' ')"
+  case "$differs" in
+    *'MISCOUNT|c|s|its summary says 2 skipped, 1 SKIP line(s) read above it'*) ;;
+    *) printf 'an output whose summary says 2 skipped with 1 SKIP line gave no MISCOUNT line: %s' \
+      "$(printf '%s' "$differs" | tr '\n' ' ')" ;;
+  esac
+}
 
 case "${1:-}" in
   ctest)
     cell=$2; shift 2
     for log in "$@"; do
       [ -f "$log" ] || { printf 'NOTRUN|%s|-|no CTest record at %s\n' "$cell" "$log"; continue; }
-      awk -v cell="$cell" '
-        /^[0-9]+\/[0-9]+ Testing: / { suite = $3; ++tests }
-        /^== [A-Za-z0-9_-]+: / { printf "SUITE|%s|%s|%s\n", cell, suite, $0 }
-        /^  SKIP  / { line = $0; sub(/^  SKIP  /, "", line); sub(/\r$/, "", line); printf "NOTRUN|%s|%s|%s\n", cell, suite, line }
-        END { if (!tests) printf "NOTRUN|%s|-|no test in the CTest record at %s\n", cell, FILENAME }
-      ' "$log"
+      reader "$cell" "" ctest "$log"
     done ;;
   suite)
     cell=$2; suite=$3; log=$4
     [ -f "$log" ] || { printf 'NOTRUN|%s|%s|no output at %s\n' "$cell" "$suite" "$log"; exit 0; }
-    awk -v cell="$cell" -v suite="$suite" '
-      /^== [A-Za-z0-9_-]+: / { printf "SUITE|%s|%s|%s\n", cell, suite, $0 }
-      /^  SKIP  / { line = $0; sub(/^  SKIP  /, "", line); sub(/\r$/, "", line); printf "NOTRUN|%s|%s|%s\n", cell, suite, line }
-    ' "$log" ;;
+    reader "$cell" "$suite" suite "$log" ;;
   compare)
     row=$2; shift 2
     list="$here/.github/ci/skips/$row.txt"
-    seen=$(cat "$@" 2>/dev/null | grep '^NOTRUN|' | sed 's/^NOTRUN|//' | sort)
+    unread=""; lines=""
+    [ "$#" -gt 0 ] || unread=" no file named ;;"
+    for file in "$@"; do
+      if [ -f "$file" ] && part=$(cat -- "$file" 2> /dev/null); then lines="$lines$part"$'\n'; else unread="$unread $file ;;"; fi
+    done
+    seen=$(printf '%s\n' "$lines" | grep '^NOTRUN|' | sed 's/^NOTRUN|//' | sort)
     n=$(printf '%s' "$seen" | grep -c . || true)
     if [ ! -f "$list" ]; then
       printf 'RESULT|skip-list|FAIL|row %s has no list at .github/ci/skips/%s.txt (%s not-run line(s) seen)\n' "$row" "$row" "$n"
       exit 1
     fi
+    if [ -n "$unread" ]; then
+      printf 'RESULT|skip-list|FAIL|row %s: missing, or cannot be read:%s what it held was not compared\n' "$row" "$unread"
+      exit 1
+    fi
+    dead=$(live)
+    if [ -n "$dead" ]; then
+      printf 'RESULT|skip-list|FAIL|row %s: this script no longer reads a suite as it says -- %s\n' "$row" "$dead"
+      exit 1
+    fi
     want=$(grep -v '^[[:space:]]*#' "$list" | grep -v '^[[:space:]]*$' | sed 's/\r$//' | sort)
     extra=$(comm -23 <(printf '%s\n' "$seen" | grep .) <(printf '%s\n' "$want" | grep .))
     gone=$(comm -13 <(printf '%s\n' "$seen" | grep .) <(printf '%s\n' "$want" | grep .))
-    if [ -z "$extra" ] && [ -z "$gone" ]; then
-      printf 'RESULT|skip-list|PASS|row %s: %s not-run line(s), each on its list, none of the list missing\n' "$row" "$n"
+    miscounts=$(printf '%s\n' "$lines" | grep '^MISCOUNT|' | sed 's/^MISCOUNT|//')
+    suites=$(printf '%s\n' "$lines" |
+      grep -cE '^SUITE\|[^|]*\|[^|]*\|== [A-Za-z0-9_-]+: [0-9]+ run, [0-9]+ failed(, [0-9]+ skipped)? ==$' || true)
+    if [ -z "$extra" ] && [ -z "$gone" ] && [ -z "$miscounts" ] && [ "$suites" -gt 0 ]; then
+      printf 'RESULT|skip-list|PASS|row %s: %s not-run line(s), each on its list, none of the list missing; %s summary line(s), each counting the SKIP lines read\n' "$row" "$n" "$suites"
       exit 0
     fi
     printf 'RESULT|skip-list|FAIL|row %s:' "$row"
     [ -n "$extra" ] && printf ' not on the list: %s;' "$(printf '%s\n' "$extra" | sed 's/$/ ;;/' | tr '\n' ' ')"
     [ -n "$gone" ] && printf ' on the list, did not happen: %s' "$(printf '%s\n' "$gone" | sed 's/$/ ;;/' | tr '\n' ' ')"
+    more=${gone:+;}
+    [ -n "$miscounts" ] && printf '%s the SKIP lines read are not the number the suite says: %s' "$more" "$(printf '%s\n' "$miscounts" | sed 's/$/ ;;/' | tr '\n' ' ')"
+    more=${gone:+;}${miscounts:+;}
+    [ "$suites" -gt 0 ] || printf '%s no summary line of any suite in what was read: no suite was read' "${more:0:1}"
     printf '\n'
     exit 1 ;;
+  self-test)
+    # Each case plants one input in a scratch copy of this script's tree and requires the answer, word for word where a
+    # line is the answer: a rule taken out of the script above turns a case of its own MISSED.
+    work=$(mktemp -d) || exit 2
+    trap 'rm -rf "$work"' EXIT
+    mkdir -p "$work/scripts" "$work/.github/ci/skips" || exit 2
+    cp "$0" "$work/scripts/skip-list.sh" || exit 2
+    run() { bash "$work/scripts/skip-list.sh" "$@"; }
+    cases=0; missed=0
+    is() { # <what> <got> <wanted>
+      cases=$((cases + 1))
+      [ "$2" = "$3" ] && return 0
+      missed=$((missed + 1)); printf 'MISSED  %s\n  got:    %s\n  wanted: %s\n' "$1" "$(printf '%s' "$2" | tr '\n' '~')" "$(printf '%s' "$3" | tr '\n' '~')"
+    }
+    holds() { # <what> <got> <a part it must hold>
+      cases=$((cases + 1))
+      case "$2" in *"$3"*) return 0 ;; esac
+      missed=$((missed + 1)); printf 'MISSED  %s\n  got:    %s\n  wanted, within it: %s\n' "$1" "$(printf '%s' "$2" | tr '\n' '~')" "$3"
+    }
+    one='NOTRUN|c1|watchers|b (why)
+SUITE|c1|watchers|== watchers: 1 run, 0 failed, 1 skipped =='
+
+    # ---- a suite's output
+    printf '  PASS  a\n  SKIP  b (why)\n\n== watchers: 1 run, 0 failed, 1 skipped ==\n' > "$work/s1.log"
+    is "a suite: its SKIP line and its summary, the count agreeing" "$(run suite c1 watchers "$work/s1.log")" "$one"
+    printf '  PASS  a\r\n  SKIP  b (why)\r\n\r\n== watchers: 1 run, 0 failed, 1 skipped ==\r\n' > "$work/s1-crlf.log"
+    is "the same written CR LF reads as its LF twin" "$(run suite c1 watchers "$work/s1-crlf.log")" "$one"
+    printf '  SKIP  b (why)\n SKIP  one-space (why)\n\tSKIP  tab (why)\n[stderr]   SKIP  prefixed (why)\n  SKIP b2 (one space after)\n\n== watchers: 1 run, 0 failed, 5 skipped ==\n' > "$work/s4.log"
+    holds "five skipped by the summary, one SKIP line in the form read: both numbers named" \
+      "$(run suite c1 watchers "$work/s4.log")" 'MISCOUNT|c1|watchers|its summary says 5 skipped, 1 SKIP line(s) read above it'
+    printf '  SKIP  a (why)\n  SKIP  b (why)\n== watchers: 3 run, 0 failed, 1 skipped ==\n' > "$work/more.log"
+    holds "more SKIP lines read than the summary says" "$(run suite c1 watchers "$work/more.log")" \
+      'MISCOUNT|c1|watchers|its summary says 1 skipped, 2 SKIP line(s) read above it'
+    printf '  SKIP  timer (why)\n' > "$work/cut.log"
+    is "an output with no summary line: no count to hold its SKIP line against" "$(run suite c1 watchers "$work/cut.log")" \
+      'NOTRUN|c1|watchers|timer (why)
+MISCOUNT|c1|watchers|no summary line in its output, 1 SKIP line(s) read: the output is not the suite whole'
+    printf '  PASS  a\n' > "$work/cut0.log"
+    holds "an output with no summary line and no SKIP line is no whole output either" \
+      "$(run suite c1 watchers "$work/cut0.log")" 'MISCOUNT|c1|watchers|no summary line in its output, 0 SKIP line(s) read'
+    printf '== watchers: 2 run, 0 failed, 0 skipped ==\n  SKIP  late (why)\n' > "$work/behind.log"
+    holds "a SKIP line behind the summary is counted by none" "$(run suite c1 watchers "$work/behind.log")" \
+      'MISCOUNT|c1|watchers|1 SKIP line(s) read behind its last summary line'
+    printf '\n== event-compat: 9 run, 0 failed ==\n' > "$work/nothird.log"
+    is "a summary with no third number: none skipped, none read" "$(run suite c1 event-compat "$work/nothird.log")" \
+      'SUITE|c1|event-compat|== event-compat: 9 run, 0 failed =='
+    printf '  SKIP  x (why)\n== event-compat: 9 run, 0 failed ==\n' > "$work/nothird1.log"
+    holds "a summary with no third number and a SKIP line above it" "$(run suite c1 event-compat "$work/nothird1.log")" \
+      'MISCOUNT|c1|event-compat|its summary says 0 skipped, 1 SKIP line(s) read above it'
+    printf '  PASS  a\n== FAIL: only 4 checks ran; 9 are unconditional ==\n' > "$work/floor-alone.log"
+    holds "a == line that is no summary does not stand for one" "$(run suite c1 watchers "$work/floor-alone.log")" \
+      'MISCOUNT|c1|watchers|no summary line in its output, 0 SKIP line(s) read'
+    printf '== watchers: 4 run, 1 failed, 0 skipped ==\n== FAIL: only 4 checks ran; 9 are unconditional ==\n' > "$work/floor.log"
+    is "a suite's second == line is printed and is no summary" "$(run suite c1 watchers "$work/floor.log")" \
+      'SUITE|c1|watchers|== watchers: 4 run, 1 failed, 0 skipped ==
+SUITE|c1|watchers|== FAIL: only 4 checks ran; 9 are unconditional =='
+    is "an output that is not there is a NOTRUN line" "$(run suite c1 watchers "$work/none.log")" \
+      "NOTRUN|c1|watchers|no output at $work/none.log"
+
+    # ---- CTest's record
+    record() { # <line end> <test> <output line>... : one test of a record, as CTest writes it
+      local end=$1 name=$2; shift 2
+      printf '1/2 Testing: %s%b1/2 Test: %s%bOutput:%b----------%b' "$name" "$end" "$name" "$end" "$end" "$end"
+      for line in "$@"; do printf '%s%b' "$line" "$end"; done
+      printf '<end of output>%bTest time =   0.01 sec%b' "$end" "$end"
+    }
+    { printf 'Start testing: now\n'
+      record '\n' watchers '  SKIP  b (why)' '' '== watchers: 1 run, 0 failed, 1 skipped =='
+      record '\n' loops '  PASS  x' '== loops: 80 run, 0 failed, 0 skipped =='
+      printf 'End testing: now\n'; } > "$work/LastTest.log"
+    two="$one
+SUITE|c1|loops|== loops: 80 run, 0 failed, 0 skipped =="
+    is "a record of two tests: each suite named by its Testing: line" "$(run ctest c1 "$work/LastTest.log")" "$two"
+    { printf 'Start testing: now\r\n'
+      record '\r\n' watchers '  SKIP  b (why)' '' '== watchers: 1 run, 0 failed, 1 skipped =='
+      record '\r\n' loops '  PASS  x' '== loops: 80 run, 0 failed, 0 skipped =='
+      printf 'End testing: now\r\n'; } > "$work/LastTest-crlf.log"
+    is "the same record written CR LF: no CR in a suite's name, a line or a summary" \
+      "$(run ctest c1 "$work/LastTest-crlf.log")" "$two"
+    { record '\n' watchers '  SKIP  b (why)' '== watchers: 1 run, 0 failed, 1 skipped =='
+      record '\n' loops '  SKIP  y (why)' '  SKIP  z (why)' '== loops: 80 run, 0 failed, 1 skipped =='; } > "$work/LastTest-2.log"
+    holds "the count is each test's own: one agrees, the next does not" "$(run ctest c1 "$work/LastTest-2.log")" \
+      'MISCOUNT|c1|loops|its summary says 1 skipped, 2 SKIP line(s) read above it'
+    { record '\n' watchers '  SKIP  b (why)' '== watchers: 1 run, 0 failed, 1 skipped =='
+      record '\n' loops '  SKIP  y (why)'; } > "$work/LastTest-cut.log"
+    holds "a test whose output ends before its summary" "$(run ctest c1 "$work/LastTest-cut.log")" \
+      'MISCOUNT|c1|loops|no summary line in its output, 1 SKIP line(s) read'
+    { record '\n' watchers '  PASS  a'
+      record '\n' loops '== loops: 80 run, 0 failed, 0 skipped =='; } > "$work/LastTest-first.log"
+    holds "the first test's missing summary is not answered by the next test's" "$(run ctest c1 "$work/LastTest-first.log")" \
+      'MISCOUNT|c1|watchers|no summary line in its output, 0 SKIP line(s) read'
+    { printf 'Start testing: now\n  SKIP  early (why)\n'
+      record '\n' loops '== loops: 80 run, 0 failed, 0 skipped =='; } > "$work/LastTest-outside.log"
+    holds "a SKIP line before the record's first test belongs to no suite" "$(run ctest c1 "$work/LastTest-outside.log")" \
+      'MISCOUNT|c1||1 SKIP line(s) read outside every test of the record'
+    printf 'Start testing: now\nEnd testing: now\n' > "$work/LastTest-none.log"
+    is "a record that holds no test" "$(run ctest c1 "$work/LastTest-none.log")" \
+      "NOTRUN|c1|-|no test in the CTest record at $work/LastTest-none.log"
+    is "a record that is not there" "$(run ctest c1 "$work/absent.log")" "NOTRUN|c1|-|no CTest record at $work/absent.log"
+
+    # ---- compare
+    printf 'c1|watchers|b (why)' > "$work/.github/ci/skips/row.txt"
+    printf '# a comment\r\n\r\nc1|watchers|b (why)\r\n' > "$work/.github/ci/skips/crlf.txt"
+    printf 'c1|watchers|b (why)\n' > "$work/.github/ci/skips/my row.txt"
+    : > "$work/.github/ci/skips/empty.txt"
+    printf 'c1|watchers|b (why)\nc1|watchers|c (why)\n' > "$work/.github/ci/skips/two.txt"
+    printf '%s\n' "$one" > "$work/n1.log"
+    pass='RESULT|skip-list|PASS|row %s: 1 not-run line(s), each on its list, none of the list missing; 1 summary line(s), each counting the SKIP lines read'
+    # shellcheck disable=SC2059
+    is "the line read is the list's one line (a list with no final newline)" "$(run compare row "$work/n1.log")" "$(printf "$pass" row)"
+    # shellcheck disable=SC2059
+    is "a CR LF list with a comment and a blank line" "$(run compare crlf "$work/n1.log")" "$(printf "$pass" crlf)"
+    # shellcheck disable=SC2059
+    is "a row whose name holds a blank" "$(run compare "my row" "$work/n1.log")" "$(printf "$pass" "my row")"
+    run compare row "$work/n1.log" > /dev/null; is "PASS exits 0" "$?" 0
+    is "a line not on the list" "$(run compare empty "$work/n1.log")" \
+      'RESULT|skip-list|FAIL|row empty: not on the list: c1|watchers|b (why) ;; ;'
+    run compare empty "$work/n1.log" > /dev/null; is "FAIL exits 1" "$?" 1
+    is "a listed line that did not happen" "$(run compare two "$work/n1.log")" \
+      'RESULT|skip-list|FAIL|row two: on the list, did not happen: c1|watchers|c (why) ;; '
+    printf '%s\n%s\n' "$one" "$one" > "$work/n7.log"
+    is "the same line twice against a list that holds it once" "$(run compare row "$work/n7.log")" \
+      'RESULT|skip-list|FAIL|row row: not on the list: c1|watchers|b (why) ;; ;'
+    is "a row with no list" "$(run compare nolist "$work/n1.log")" \
+      'RESULT|skip-list|FAIL|row nolist has no list at .github/ci/skips/nolist.txt (1 not-run line(s) seen)'
+    run compare nolist "$work/n1.log" > /dev/null; is "and exits 1" "$?" 1
+    run suite c1 watchers "$work/s4.log" > "$work/n4.log"
+    holds "a MISCOUNT line fails the row though its NOTRUN lines are the list's" "$(run compare row "$work/n4.log")" \
+      'RESULT|skip-list|FAIL|row row: the SKIP lines read are not the number the suite says: c1|watchers|its summary says 5 skipped, 1 SKIP line(s) read above it ;; '
+    run compare row "$work/n4.log" > /dev/null; is "and exits 1" "$?" 1
+    printf 'NOTRUN|c1|watchers|x (why)\nMISCOUNT|c1|watchers|no summary line in its output, 1 SKIP line(s) read\n' > "$work/all.log"
+    is "every difference at once, each said" "$(run compare row "$work/all.log")" \
+      'RESULT|skip-list|FAIL|row row: not on the list: c1|watchers|x (why) ;; ; on the list, did not happen: c1|watchers|b (why) ;; ; the SKIP lines read are not the number the suite says: c1|watchers|no summary line in its output, 1 SKIP line(s) read ;; ; no summary line of any suite in what was read: no suite was read'
+    is "a file that is not there, the list empty" "$(run compare empty "$work/absent.log")" \
+      "RESULT|skip-list|FAIL|row empty: missing, or cannot be read: $work/absent.log ;; what it held was not compared"
+    run compare empty "$work/absent.log" > /dev/null 2>&1; is "and exits 1" "$?" 1
+    holds "one file there and one not: the row fails on the one missing" "$(run compare row "$work/n1.log" "$work/absent.log")" \
+      "missing, or cannot be read: $work/absent.log ;;"
+    holds "no file named" "$(run compare empty < /dev/null)" 'missing, or cannot be read: no file named ;;'
+    holds "a directory named as a file" "$(run compare row "$work/scripts")" "missing, or cannot be read: $work/scripts ;;"
+    if [ "$(id -u)" != 0 ] && chmod 000 "$work/n7.log" 2> /dev/null && ! cat "$work/n7.log" > /dev/null 2>&1; then
+      holds "a file that cannot be read" "$(run compare row "$work/n7.log")" "missing, or cannot be read: $work/n7.log ;;"
+    else
+      printf 'SKIPPED a file that cannot be read (this user reads every file)\n'
+    fi
+    : > "$work/blank.log"
+    is "files that hold no summary line of any suite, the list empty" "$(run compare empty "$work/blank.log")" \
+      'RESULT|skip-list|FAIL|row empty: no summary line of any suite in what was read: no suite was read'
+    printf 'SUITE|c1|watchers|== FAIL: only 4 checks ran; 9 are unconditional ==\n' > "$work/floor-only.log"
+    is "a SUITE line that is no summary line is no suite read" "$(run compare empty "$work/floor-only.log")" \
+      'RESULT|skip-list|FAIL|row empty: no summary line of any suite in what was read: no suite was read'
+    printf 'NOTRUN|c1|watchers|b (why)\n' > "$work/n8.log"
+    holds "NOTRUN lines with no summary line beside them" "$(run compare row "$work/n8.log")" \
+      'no summary line of any suite in what was read'
+
+    # ---- a reader that no longer reads as the head says: compare asks it first, and answers no PASS
+    dead() { # <name> <sed expression>: a copy of this script with one rule of its reader taken out
+      mkdir -p "$work/$1/scripts" "$work/$1/.github/ci/skips"
+      cp "$work/.github/ci/skips/row.txt" "$work/$1/.github/ci/skips/row.txt"
+      sed "$2" "$work/scripts/skip-list.sh" > "$work/$1/scripts/skip-list.sh"
+      cmp -s "$work/scripts/skip-list.sh" "$work/$1/scripts/skip-list.sh" && printf 'the plant %s changed nothing\n' "$1"
+    }
+    is "the plant: a reader that compares no count" "$(dead uncounted 's/if (said != seen) miscount/if (0) miscount/')" ""
+    holds "a reader that compares no count: the row fails before anything is compared" \
+      "$(bash "$work/uncounted/scripts/skip-list.sh" compare row "$work/n1.log")" \
+      'RESULT|skip-list|FAIL|row row: this script no longer reads a suite as it says -- an output whose summary says 2 skipped with 1 SKIP line gave no MISCOUNT line'
+    bash "$work/uncounted/scripts/skip-list.sh" compare row "$work/n1.log" > /dev/null; is "and exits 1" "$?" 1
+    is "the plant: a reader that keeps a line's CR" "$(dead cr 's/^    { sub(.*r\$.*) }$//')" ""
+    holds "a reader that keeps a line's CR: the row fails before anything is compared" \
+      "$(bash "$work/cr/scripts/skip-list.sh" compare row "$work/n1.log")" \
+      'RESULT|skip-list|FAIL|row row: this script no longer reads a suite as it says -- an output whose count agrees was read as:'
+
+    if [ "$missed" -eq 0 ]; then
+      printf 'RESULT|skip-list-self-test|PASS|%s case(s), each as required\n' "$cases"; exit 0
+    fi
+    printf 'RESULT|skip-list-self-test|FAIL|%s of %s case(s) MISSED\n' "$missed" "$cases"; exit 1 ;;
   *)
-    sed -n '2,25p' "$0"; exit 2 ;;
+    sed -n '2,41p' "$0"; exit 2 ;;
 esac

@@ -2827,6 +2827,128 @@ static int rl_run(int nr, int nr2, int error, unsigned of, unsigned then, int qu
     if (got != pid) return -1000;
     return WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
 }
+/* ---- a refusal is not answered by trying again for ever (QB-1284) ----
+ * A loop that noted a refusal and never changed the call would make its pass again at once, for ever: the timers
+ * would fire and the pipe be told all the same, and no case above would see it. Each case is a process of its own,
+ * all side by side: a loop that has served, the filter, a quiet descriptor to arm -- a submission is pending as the
+ * wait begins --, then one second of waiting for a timer with no event. Counted: the passes the loop makes in that
+ * second -- which a loaded host does not move -- and, as a second witness with a wide margin, the processor time of
+ * the thread (CLOCK_THREAD_CPUTIME_ID). Beside them the same loops with no filter; the epoll one is the loop born on
+ * epoll that the others become. Measured on Linux 6.6: one pass with no filter; one for epoll_pwait2, the refused wait
+ * made again inside it; two for linux aio; four for io_uring -- the refusal noted, the change, a wait the kernel ends
+ * some tens of milliseconds later as it takes the closed ring down, the wait. A loop that tries again for ever makes
+ * hundreds of thousands, and spends the second on the processor. */
+struct sp_result { int code, passes; unsigned backend; double cpu; };
+static void sp_child(int out, int nr, int nr2, int error, unsigned of) {
+    struct ev_loop *l; ev_timer t; ev_io io, quiet; int p[2], q[2]; struct sp_result r; struct timespec c0, c1; ev_tstamp began;
+    memset(&r, 0, sizeof r);
+    r.code = 11;
+    l = ev_loop_new(of | EVFLAG_NOENV);
+    if (l) {
+        r.code = 12;
+        if (ev_backend(l) == of) {
+            r.code = 14;
+            if (pipe(p) == 0 && pipe(q) == 0 && write(p[1], "x", 1) == 1) {
+                ev_io_init(&io, rc_io_cb, p[0], EV_READ); ev_io_start(l, &io);
+                ev_timer_init(&t, rc_timer_cb, 0.005, 0.0); ev_timer_start(l, &t);
+                ev_run(l, 0);
+                r.code = 13;
+                if (rc_timer && rc_io) {
+                    r.code = 10;
+                    if (!error || rc_filter(nr, nr2, error)) {
+                        ev_io_init(&quiet, rc_io_cb, q[0], EV_READ); ev_io_start(l, &quiet);
+                        rc_timer = 0;
+                        ev_now_update(l);
+                        ev_timer_set(&t, 1.0, 0.0); ev_timer_start(l, &t);
+                        began = ev_time();
+                        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+                        while (!rc_timer && ev_time() - began < 5.) { ev_run(l, EVRUN_ONCE); ++r.passes; }
+                        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+                        r.cpu     = (double) (c1.tv_sec - c0.tv_sec) + (double) (c1.tv_nsec - c0.tv_nsec) * 1e-9;
+                        r.backend = ev_backend(l);
+                        r.code    = rc_timer ? 0 : 15;
+                    }
+                }
+            }
+        }
+    }
+    if (write(out, &r, sizeof r) != (ssize_t) sizeof r) _exit(1);
+    _exit(0);
+}
+#define SP_MAX 16
+static void test_refusals_do_not_spin(void) {
+    static const struct { const char *call; int nr, nr2; unsigned of; } rows[] = {
+        {"no filter", 0, 0, EVBACKEND_EPOLL},
+#if EV_USE_EPOLL_PWAIT2 && defined(SYS_epoll_pwait2)
+        {"epoll_pwait2", SYS_epoll_pwait2, 0, EVBACKEND_EPOLL},
+#endif
+#if EV_USE_IOURING && EV_USE_EPOLL && defined(SYS_io_uring_enter)
+        {"no filter", 0, 0, EVBACKEND_IOURING},
+        {"io_uring_enter", SYS_io_uring_enter, 0, EVBACKEND_IOURING},
+        {"timerfd_settime", SYS_timerfd_settime, RC_TIMERFD_SETTIME64, EVBACKEND_IOURING},
+#endif
+#if EV_USE_LINUXAIO
+        {"no filter", 0, 0, EVBACKEND_LINUXAIO},
+        {"io_submit", SYS_io_submit, 0, EVBACKEND_LINUXAIO},
+        {"io_getevents", SYS_io_getevents, 0, EVBACKEND_LINUXAIO},
+#endif
+        {NULL, 0, 0, 0}};
+    static const struct { int error; const char *name; } errors[] = {{ENOSYS, "ENOSYS"}, {EPERM, "EPERM"}};
+    struct { size_t row; int error; const char *ename; pid_t pid; int fd; struct sp_result r; int got; } c[SP_MAX];
+    struct sigaction chld, old_chld;
+    size_t i, e, n = 0, k;
+    int    control_passes[SP_MAX];
+    memset(&chld, 0, sizeof chld);
+    chld.sa_handler = SIG_DFL;
+    sigemptyset(&chld.sa_mask);
+    sigaction(SIGCHLD, &chld, &old_chld);
+    for (i = 0; rows[i].call; ++i)
+        for (e = 0; e < (rows[i].nr ? sizeof errors / sizeof errors[0] : 1) && n < SP_MAX; ++e, ++n) {
+            int ends[2];
+            c[n].row = i; c[n].error = rows[i].nr ? errors[e].error : 0; c[n].ename = rows[i].nr ? errors[e].name : ""; c[n].got = 0; c[n].fd = -1;
+            c[n].pid = -1;
+            if (pipe(ends) != 0) continue;
+            c[n].pid = fork();
+            if (c[n].pid == 0) { close(ends[0]); sp_child(ends[1], rows[i].nr, rows[i].nr2, c[n].error, rows[i].of); }
+            close(ends[1]);
+            c[n].fd = ends[0];
+        }
+    for (k = 0; k < n; ++k) {
+        int status; pid_t got;
+        if (c[k].pid <= 0) continue;
+        c[k].got = read(c[k].fd, &c[k].r, sizeof c[k].r) == (ssize_t) sizeof c[k].r;
+        close(c[k].fd);
+        do got = waitpid(c[k].pid, &status, 0); while (got < 0 && errno == EINTR);
+    }
+    sigaction(SIGCHLD, &old_chld, NULL);
+    /* the passes of each backend's loop with no filter */
+    for (k = 0; k < n; ++k)
+        control_passes[k] = -1;
+    for (k = 0; k < n; ++k)
+        if (!rows[c[k].row].nr && c[k].got && c[k].r.code == 0)
+            for (i = 0; i < n; ++i)
+                if (rows[c[i].row].of == rows[c[k].row].of) control_passes[i] = c[k].r.passes;
+    for (k = 0; k < n; ++k) {
+        char name[400];
+        const char *on = rows[c[k].row].of == EVBACKEND_EPOLL ? "epoll" : rows[c[k].row].of == EVBACKEND_IOURING ? "io_uring" : "linux aio";
+        if (!rows[c[k].row].nr) {
+            snprintf(name, sizeof name, "control, no filter: a loop on %s waits one second for a timer with no event in a few passes, and takes next to no processor time (QB-1284)", on);
+            if (!c[k].got || c[k].r.code == 11 || c[k].r.code == 12) { SKIP(name, "no such loop here"); continue; }
+            printf("        %s, no filter: %d pass(es), %.4f s of processor time, its process said %d\n", on, c[k].r.passes, c[k].r.cpu, c[k].r.code);
+            OK(c[k].r.code == 0 && c[k].r.passes >= 1 && c[k].r.passes <= 4 && c[k].r.cpu < 0.25, name);
+            continue;
+        }
+        snprintf(name, sizeof name, "%s refused %s once the %s loop is up: the second of waiting that follows takes a few passes, no more than eight beyond the same loop's with no filter, and next to no processor time -- the refusal is not answered by trying again for ever (QB-1284)",
+                 rows[c[k].row].call, c[k].ename, on);
+        if (control_passes[k] < 0) { SKIP(name, "without a filter the same process does not get a loop that serves here"); continue; }
+        if (!c[k].got) { OK(0, name); continue; }
+        if (c[k].r.code == 10) { SKIP(name, "no seccomp filter can be put on a process here"); continue; }
+        printf("        %s %s on %s: %d pass(es) (%d with no filter), %.4f s of processor time, backend %u after, its process said %d\n",
+               rows[c[k].row].call, c[k].ename, on, c[k].r.passes, control_passes[k], c[k].r.cpu, c[k].r.backend, c[k].r.code);
+        OK(c[k].r.code == 0 && c[k].r.passes >= 1 && c[k].r.passes <= control_passes[k] + 8 && c[k].r.cpu < 0.25, name);
+    }
+}
+
 static void test_late_refusals(void) {
     static const struct { const char *call; int nr, nr2; unsigned of, then; const char *how; } rows[] = {
 #if EV_USE_EPOLL_PWAIT2 && defined(SYS_epoll_pwait2)
@@ -3038,6 +3160,7 @@ int main(void) {
     on_own_thread_case(test_iouring_comes_up, "io_uring: a loop asked for it where the kernel gives it");
     test_refused_calls();
     test_late_refusals();
+    test_refusals_do_not_spin();
 # else
     SKIP("a call refused by a seccomp filter", "the kernel's headers describe no seccomp filter here");
 # endif

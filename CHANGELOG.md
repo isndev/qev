@@ -218,7 +218,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   refusal and the change (its descriptors counted: none left), the descriptors held after the change counted beside
   those of a loop born on epoll, and an errno of the call's own planted once for each backend.
 
-- **io_uring: a submission refused while completions overflowed is made again (qb Huly QB-1284).** Linux 5.6 to 5.12
+- **io_uring: a submission refused while completions overflowed is made again (qb Huly QB-1284).** Linux 5.5 to 5.12
   refuse a submission (`EBUSY` from `io_uring_enter`) while completions that found the completion queue full wait for
   room in it: the kernel brings them in only as the queue is read. The backend took every refusal but `EINTR` for
   fatal, so a loop with more descriptors ready at one reify than its two queues hold -- 64 submissions, 128
@@ -227,12 +227,15 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   too, and the submission is made again. A refusal with nothing in the queue to read is not that one: it stays the
   error it was, and no submission is made again for it. The reading can happen under the reify that fills the
   submission ring: the pass that follows does not wait on what it told, and a blocking pass refused in its own
-  submission ends without sleeping. A submission that passes costs no instruction more. Linux 5.13 and later never
-  refuse so, and `test-linux-internals` makes the refusal itself, at the system call: once and four times in one pass
-  over 300 ready descriptors, with nothing to read (the error, once), in a blocking pass's own submission, and under
-  the reify of a blocking pass that then reads a hundred cancelled polls. `test-loops`' passes over 300 ready
-  descriptors meet the kernel's own refusal on 5.6 to 5.12. No kernel of 5.6 to 5.12 has run either suite yet: the
-  recovery is proved against the refusal made here, on Linux 6.6.
+  submission ends without sleeping; when the reading took the expiry of the loop's own timerfd, armed for an earlier
+  pass's deadline, that pass arms it again before it waits, and does not end on `poll (2)`'s whole milliseconds. A
+  submission that passes costs no instruction more, a blocking pass 3 (g++ 14) or 4 (clang 19) for that expiry. Linux
+  5.13 and later never refuse so, and `test-linux-internals` makes the refusal itself, at the system call: once and
+  four times in one pass over 300 ready descriptors, with nothing to read (the error, once), in a blocking pass's own
+  submission, with the timerfd's expiry in the queue it reads, and under the reify of a blocking pass that then reads a
+  hundred cancelled polls. `test-loops`' passes over 300 ready descriptors meet the kernel's own refusal on 5.5 to
+  5.12: on Debian 11's 5.10.46 it was met a hundred times in a run and recovered from each time. 5.5 to 5.9, 5.11 and
+  5.12 have run neither suite.
 
 - **io_uring: a loop keeps its count of active watchers across `ev_loop_fork` (qb Huly QB-1284).** The backend is made
   again in the child, its deadline timerfd's watcher with it, and the reference the loop gives up for that watcher was

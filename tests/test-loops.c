@@ -2449,7 +2449,7 @@ static void test_iouring_blocking_timer(void) {
    passes every one of the 300 has been told several times. The blocking pass asks the same way, in its own code:
    fifty EVRUN_ONCE passes then tell every descriptor again, and none waits for the 50 ms timer beside them: read around
    the wait itself, by the loop's release and acquire callbacks -- a host that stops a pass lets the timer fire unwaited.
-   Linux 5.6 to 5.12 also refuse a submission while such a backlog stands (EBUSY, until the queue is read): there the
+   Linux 5.5 to 5.12 also refuse a submission while such a backlog stands (EBUSY, until the queue is read): there the
    reify of these 300 meets it, reads the queue and submits again -- test-linux-internals makes that refusal on any
    kernel. */
 #define OV_FDS 300

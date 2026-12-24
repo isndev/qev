@@ -282,6 +282,27 @@ static void test_qpc_conversions(void) {
     port__qpc_frequency = saved;
 }
 
+/* ---- the pair a loop wakes itself through is not inherited by a child (Huly QB-1284) ----
+   ev_pipe() makes the pair of connected sockets a loop's wake-up goes through. Both ends were inheritable handles: a
+   child made with bInheritHandles got them, and kept the pair open after its parent's loop had ended. Read from the
+   handles themselves. */
+static void test_wakeup_pair_not_inherited(void) {
+    int     fds[2] = {-1, -1};
+    DWORD   f0 = HANDLE_FLAG_INHERIT, f1 = HANDLE_FLAG_INHERIT;
+    WSADATA wsa;
+    int     made = WSAStartup(MAKEWORD(2, 2), &wsa) == 0 && ev_pipe(fds) == 0; /* no loop was made yet in this process */
+    int     read = made && GetHandleInformation((HANDLE) EV_FD_TO_WIN32_HANDLE(fds[0]), &f0)
+                 && GetHandleInformation((HANDLE) EV_FD_TO_WIN32_HANDLE(fds[1]), &f1);
+    printf("        pair made %d, flags read %d, inherit flag of each end: %lu, %lu\n", made, read,
+           (unsigned long) (f0 & HANDLE_FLAG_INHERIT), (unsigned long) (f1 & HANDLE_FLAG_INHERIT));
+    OK(made && read && !(f0 & HANDLE_FLAG_INHERIT) && !(f1 & HANDLE_FLAG_INHERIT),
+       "neither end of the wake-up pair is a handle a child inherits (QB-1284)");
+    if (made) {
+        EV_WIN32_CLOSE_FD(fds[0]);
+        EV_WIN32_CLOSE_FD(fds[1]);
+    }
+}
+
 /* ---- 4. a wait port_wait() makes again (QB-1283) ---- */
 
 static int    ew_fired;
@@ -332,6 +353,7 @@ int main(void) {
     test_registry_later_growth();
     test_registry_acquire_fails();
     test_qpc_conversions();
+    test_wakeup_pair_not_inherited();
     test_port_wait_again();
 
     printf("\n== win32-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);

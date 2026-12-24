@@ -137,6 +137,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
   nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
 
+- **Windows: the pair a loop wakes itself through is not inherited by a child (qb Huly QB-1284).** The two connected
+  sockets `ev_pipe ()` makes were inheritable handles: a child process created with `bInheritHandles` got both ends and
+  kept the pair open after its parent's loop had ended. Each socket is made with `WSA_FLAG_NO_HANDLE_INHERIT` where
+  `WSASocket` is used, the flag cleared right after it elsewhere, and the accepted end right after `accept`. Case:
+  `test-win32-internals` reads the inherit flag of both ends.
+
 - **A seccomp filter put on a process once its loop is up no longer ends it (qb Huly QB-1284).** A process that
   restricts itself after it has started -- its loop made, the calls asked and working -- met the refusal at a later
   pass: an errno the call does not have, which the loop took for fatal as every failure of that call (`ev_syserr`,

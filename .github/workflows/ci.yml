@@ -86,6 +86,11 @@ jobs:
             command -v "$c" >/dev/null || { echo "::error::$c still missing after install"; exit 1; }
           done
 
+      # The matrix ends on what the row did not run, held against its list by scripts/skip-list.sh: a script that misread
+      # a suite's output could pass there. Its own planted cases run first, with this runner's bash, awk, sed and sort.
+      - name: The skip list's own cases
+        run: bash scripts/skip-list.sh self-test
+
       - name: Build matrix (CMake static/shared · autotools · sanitizers · backends · census)
         env:
           STRICT: 1
@@ -107,6 +112,9 @@ jobs:
           persist-credentials: false
       - name: Install autotools
         run: brew install autoconf automake libtool
+      # As in the linux job: the script's own cases before the list is used, with macOS's bash, awk, sed and sort.
+      - name: The skip list's own cases
+        run: bash scripts/skip-list.sh self-test
       - name: Build matrix
         env:
           STRICT: 1
@@ -133,6 +141,11 @@ jobs:
       # months of green runs of exactly that shape.
       - name: Test (the watcher suite must actually run)
         run: ctest --test-dir build -C Release --output-on-failure
+      # The script that reads the two records below and holds the row's list, on its own planted cases first: the suites
+      # write CR LF here, and Git for Windows brings the bash, awk, sed and sort that read it.
+      - name: The skip list's own cases
+        shell: bash
+        run: bash scripts/skip-list.sh self-test
       # Six suites register here: watchers, loops, wepoll, win32-internals, the ev++.h suite and
       # the libevent layer's. The last two ran only in the POSIX build matrix until Huly QB-1071,
       # and a floor of one let a lost suite stay green: the floor is the count.

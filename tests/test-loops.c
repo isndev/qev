@@ -356,14 +356,20 @@ static void test_io_count(void) {
     ev_run(l, EVRUN_NOWAIT);              /* no fd and no wait: the backend poll is skipped -- the timer must fire anyway */
     OK(tick_fired == 1, "a timers-only EVRUN_NOWAIT pass fires the expired timer without a backend poll");
     {                                     /* a blocking wait with no fd IS the sleep: kept, not skipped */
-        ev_tstamp t0 = ev_time();
+        /* A timer counts from the loop's time, which is the pass's above: the line that pass's row writes took up to
+           400 ms on a busy disk, and the 5 ms were over before the timer was started. The loop's time is read again
+           here, after `began`: from there the 5 ms are whole, on the loop's own clock, whatever the host does. */
+        ev_tstamp began = ev_clock_now(), took;
+        int       passes = 0;
+        ev_now_update(l);
         ev_timer_init(&t, tick_cb, 0.005, 0.0); ev_timer_start(l, &t);
         tick_fired = 0;
         /* ONE blocking pass normally fires it, but a wait of whole milliseconds against a finer clock can
            return a hair before the deadline and leave the timer for the next pass (seen once on a hosted
-           Windows VM): what is asserted is the sleep, not the wait's rounding -- so pass until it fired. */
-        do ev_run(l, EVRUN_ONCE); while (tick_fired == 0 && ev_time() - t0 < 1.0);
-        OK(tick_fired == 1 && ev_time() - t0 >= 0.004, "a timers-only blocking run still sleeps until the timer fires");
+           Windows VM): what is asserted is the sleep, not the wait's rounding -- so pass until it fired. A wait
+           that is skipped makes thousands of passes of the 5 ms. */
+        do { ev_run(l, EVRUN_ONCE); ++passes; took = ev_clock_now() - began; } while (tick_fired == 0 && took < 1.0);
+        OK(tick_fired == 1 && took >= 0.005 && passes <= 10, "a timers-only blocking run still sleeps until the timer fires");
     }
 #ifndef _WIN32
     {
@@ -1430,11 +1436,12 @@ static const char *dl_live(struct dl_life *w, unsigned int flag, int rd, int nth
 #if EV_FORK_ENABLE
     ev_fork_init(&w->f, dl_fork_cb); ev_fork_start(d, &w->f); ev_unref(d);
 #endif
+    took = ev_clock_now(); /* before the loop's time is read for the timer: the 20 ms are whole from here */
+    ev_now_update(d);
     ev_timer_init(&w->t, dl_timer_cb, 0.020, 0.); ev_timer_start(d, &w->t);
-    took = ev_clock_now();
     ev_run(d, 0);
     took = ev_clock_now() - took;
-    if (!bad && (dl_hits[DL_TIMER] != 1 || took < 0.0195)) bad = "a run that ends before its 20 ms timer";
+    if (!bad && (dl_hits[DL_TIMER] != 1 || took < 0.020)) bad = "a run that ends before its 20 ms timer";
     if (!bad && (nth == 0 ? dl_released || dl_acquired : dl_released < 1 || dl_released != dl_acquired)) bad = "a wait without the release and acquire callbacks the program set";
     if (!bad && dl_hits[DL_FORK]) bad = "a fork watcher told of another loop's fork";
 #ifndef _WIN32
@@ -1835,10 +1842,23 @@ static void test_nowait_clock(void) {
     ev_run(l, EVRUN_NOWAIT);              /* one clock read per NOWAIT pass, not two -- and not zero */
     OK(ev_now(l) - before >= 0.004, "a NOWAIT pass still advances ev_now (its one clock read is the post-poll one)");
     {                                     /* the read is what an expiring timer is judged against */
-        ev_timer soon; ev_timer_init(&soon, tick_cb, 0.003, 0.0); ev_timer_start(l, &soon);
-        tick_fired = 0;
-        ev_run(l, EVRUN_NOWAIT);
-        OK(tick_fired == 0, "a timer 3 ms out does not fire on a pass that runs at once");
+        /* the loop's time read again before the start: the row above is written after the pass that read it, and a line
+           can take longer than the 3 ms. A pass that did not run at once -- the 3 ms over by the loop's own clock as it
+           ended -- says nothing, and is made again. */
+        ev_timer  soon;
+        ev_tstamp began, took;
+        int       tries = 0;
+        ev_timer_init(&soon, tick_cb, 0.003, 0.0);
+        do {
+            ev_timer_stop(l, &soon);
+            began = ev_clock_now();
+            ev_now_update(l);
+            ev_timer_set(&soon, 0.003, 0.0); ev_timer_start(l, &soon);
+            tick_fired = 0;
+            ev_run(l, EVRUN_NOWAIT);
+            took = ev_clock_now() - began;
+        } while (took >= 0.003 && ++tries < 5);
+        OK(tick_fired == 0 && took < 0.003, "a timer 3 ms out does not fire on a pass that runs at once");
         msleep(5);
         ev_run(l, EVRUN_NOWAIT);
         OK(tick_fired == 1, "and fires on the first pass after its deadline, judged on that pass's own clock read");
@@ -2007,19 +2027,23 @@ static void test_now_set_periodic(void) {
 static void test_timer_next(void) {
     struct ev_loop *l = ev_loop_new(EVFLAG_AUTO);
     ev_timer a, b;
+    ev_tstamp next;
     ev_run(l, EVRUN_NOWAIT);
     OK(*ev_timer_count_addr(l) == 0 && ev_timer_next(l) >= 1e12, "no timer: the count reads 0 and the earliest deadline is beyond any reading (1e12 s or more)");
     ev_now_update(l);
     ev_timer_init(&a, ns_cb, 3.0, 0.0); ev_timer_start(l, &a);
     ev_timer_init(&b, ns_cb, 1.0, 0.0); ev_timer_start(l, &b);
     {
-        ev_tstamp next = ev_timer_next(l), now = ev_clock_now();
+        ev_tstamp now;
+        next = ev_timer_next(l); now = ev_clock_now();
         OK(*ev_timer_count_addr(l) == 2, "the count follows ev_timer_start");
         OK(next > now + 0.9 && next < now + 1.1, "the earliest deadline is the one-second timer's, on ev_clock_now's scale");
         OK(next > now, "an embedder comparing its own reading sees the deadline ahead: nothing to fire this pass");
     }
     ev_timer_stop(l, &b);
-    OK(*ev_timer_count_addr(l) == 1 && ev_timer_next(l) > ev_clock_now() + 2.5, "stopping the earliest timer moves the deadline to the next one");
+    /* the two were started at one time of the loop: judged from the first's deadline, not from a clock that runs on while
+       the rows above are written */
+    OK(*ev_timer_count_addr(l) == 1 && ev_timer_next(l) > next + 1.999 && ev_timer_next(l) < next + 2.001, "stopping the earliest timer moves the deadline to the next one");
     ev_now_set(l, ev_timer_next(l) + 0.001);                     /* the embedder's reading passes the deadline */
     ns_fired = 0;
     ev_run(l, EVRUN_NOWAIT);

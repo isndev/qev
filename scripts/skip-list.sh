@@ -325,10 +325,16 @@ SUITE|c1|loops|== loops: 80 run, 0 failed, 1 skipped =='
       "$(bash "$work/uncounted/scripts/skip-list.sh" compare row "$work/n1.log")" \
       'RESULT|skip-list|FAIL|row row: this script no longer reads a suite as it says -- an output whose summary says 2 skipped with 1 SKIP line gave no MISCOUNT line'
     bash "$work/uncounted/scripts/skip-list.sh" compare row "$work/n1.log" > /dev/null; is "and exits 1" "$?" 1
-    is "the plant: a reader that keeps a line's CR" "$(dead cr 's/^    { sub(.*r\$.*) }$//')" ""
-    holds "a reader that keeps a line's CR: the row fails before anything is compared" \
-      "$(bash "$work/cr/scripts/skip-list.sh" compare row "$work/n1.log")" \
-      'RESULT|skip-list|FAIL|row row: this script no longer reads a suite as it says -- an output whose count agrees was read as:'
+    # An awk that opens its input as text takes the CR off before the reader sees the line: the rule has nothing to do
+    # there, and a reader without it is as good.
+    if [ "$(printf 'x\r\n' | awk '/\r$/ { print "kept" }')" = kept ]; then
+      is "the plant: a reader that keeps a line's CR" "$(dead cr 's/^    { sub(.*r\$.*) }$//')" ""
+      holds "a reader that keeps a line's CR: the row fails before anything is compared" \
+        "$(bash "$work/cr/scripts/skip-list.sh" compare row "$work/n1.log")" \
+        'RESULT|skip-list|FAIL|row row: this script no longer reads a suite as it says -- an output whose count agrees was read as:'
+    else
+      printf 'SKIPPED a reader that keeps a line'"'"'s CR (this awk takes it off itself)\n'
+    fi
 
     if [ "$missed" -eq 0 ]; then
       printf 'RESULT|skip-list-self-test|PASS|%s case(s), each as required\n' "$cases"; exit 0

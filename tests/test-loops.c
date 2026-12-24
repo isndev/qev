@@ -2422,9 +2422,31 @@ static void test_linuxaio_lifecycle(void) {
 /* More fds in flight than the first context holds: io_submit answers EAGAIN, the backend destroys
    the context and sets up a larger one (the arrays are KEPT -- they are about to be reused), and
    every watcher still reports, from the aio backend. */
+/* The system's aio quota (fs.aio-max-nr) is one for every process, and the fallback case below takes all of it on
+   purpose: a regrow another process of this suite makes at that moment is refused its larger context (io_setup:
+   EAGAIN) and goes on as epoll, as it must -- twelve suites at once had this case red in nine. A run that would fail
+   is made again, three in all; then io_setup itself is asked what the loop's regrow asks, context after context
+   (linuxaio_nr_events() in ev_linuxaio.c: 15 requests doubled at each regrow, rounded to the ring's pages), until one
+   holds the descriptors: EAGAIN on the way is the quota, a SKIP that says so; any other answer, and the case fails. */
+static int la_regrow_size(int iteration) {
+    int requests = 15 << iteration, one_page = (4096 / 32) / 2, first_page = ((4096 - 32) / 32 - 2) / 2;
+    return requests > first_page ? requests / one_page * one_page + first_page : requests;
+}
+static int la_quota_refuses(int n, int *size) {
+    int k;
+    for (k = 1; k < 16; ++k) {
+        aio_context_t ctx = 0; int cap;
+        *size = la_regrow_size(k);
+        if (syscall(SYS_io_setup, *size, &ctx) != 0) return errno == EAGAIN;
+        cap = (int) ((const unsigned *) (uintptr_t) ctx)[1];
+        syscall(SYS_io_destroy, ctx);
+        if (cap > n) return 0;
+    }
+    return 0;
+}
 static void test_linuxaio_regrow(void) {
     const char *name = "linux aio: more fds than the first context holds regrow it in place -- every watcher reports, still on aio, and teardown returns every allocation (QB-338)";
-    long before; int cap, n, got, fds[2], delivered, still_aio; struct ev_loop *l;
+    long before; int cap, n, got, fds[2], delivered, still_aio, attempt, size = 0; struct ev_loop *l;
     static ev_io ws[4096]; static int dups[4096]; struct rlimit rl;
     if (!(ev_supported_backends() & EVBACKEND_LINUXAIO)) { SKIP(name, "linux aio not available on this kernel"); return; }
     cap = la_first_ring_capacity();
@@ -2433,22 +2455,32 @@ static void test_linuxaio_regrow(void) {
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (rlim_t) n + 64 > rl.rlim_cur || n > 4096) {
         SKIP(name, "not enough descriptors to overflow the first aio context"); return;
     }
-    if (pipe(fds) != 0) { SKIP(name, "pipe() failed"); return; }
-    before = qa_now();
-    l = ev_loop_new(EVBACKEND_LINUXAIO);
-    if (!l || ev_backend(l) != EVBACKEND_LINUXAIO) {
-        if (l) ev_loop_destroy(l);
+    for (attempt = 1;; ++attempt) {
+        if (pipe(fds) != 0) { SKIP(name, "pipe() failed"); return; }
+        before = qa_now();
+        l = ev_loop_new(EVBACKEND_LINUXAIO);
+        if (!l || ev_backend(l) != EVBACKEND_LINUXAIO) {
+            if (l) ev_loop_destroy(l);
+            close(fds[0]); close(fds[1]);
+            SKIP(name, "linux aio unavailable at runtime (io_setup refused)"); return;
+        }
+        got = la_watch(l, ws, dups, 0, n, fds[0]);
+        delivered = got == n && write(fds[1], "x", 1) == 1 && la_pump(l, n);
+        still_aio = ev_backend(l) == EVBACKEND_LINUXAIO;
+        la_unwatch(l, ws, dups, got);
+        ev_loop_destroy(l);
         close(fds[0]); close(fds[1]);
-        SKIP(name, "linux aio unavailable at runtime (io_setup refused)"); return;
+        printf("        run %d: first context holds %d, %d fds in flight: all reported=%d, backend still aio=%d, %ld block(s) live after destroy\n",
+               attempt, cap, n, delivered, still_aio, qa_now() - before);
+        if ((delivered && still_aio && qa_now() == before) || attempt == 3) break;
     }
-    got = la_watch(l, ws, dups, 0, n, fds[0]);
-    delivered = got == n && write(fds[1], "x", 1) == 1 && la_pump(l, n);
-    still_aio = ev_backend(l) == EVBACKEND_LINUXAIO;
-    la_unwatch(l, ws, dups, got);
-    ev_loop_destroy(l);
-    close(fds[0]); close(fds[1]);
-    printf("        first context holds %d, %d fds in flight: all reported=%d, backend still aio=%d, %ld block(s) live after destroy\n",
-           cap, n, delivered, still_aio, qa_now() - before);
+    if (delivered && !still_aio && qa_now() == before && la_quota_refuses(n, &size)) {
+        char why[240];
+        snprintf(why, sizeof why, "three runs went on as epoll, every watcher told, and io_setup answers EAGAIN to the %d requests a regrow asks: the system's aio quota (fs.aio-max-nr) is taken by other processes",
+                 size);
+        SKIP(name, why);
+        return;
+    }
     OK(delivered && still_aio && qa_now() == before, name);
 }
 /* The same overflow with the system-wide aio quota taken (/proc/sys/fs/aio-max-nr): the larger

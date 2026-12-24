@@ -164,9 +164,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   the file stayed open behind the program's `close ()`, and the peer never saw the end. The queue grew by an entry at
   every such change. In v5.2.0 too. A request now knows its place in the queue, kept in `aio_key`, which the kernel
   writes 0 into as it takes the request: changed, it asks for the new events where it stands; stopped, it leaves the
-  queue. Only a request the kernel took is cancelled. One store more for each request queued, and nothing on another
-  backend. Cases: `test-linux-internals`, each in a process of its own: stopped and closed, let go, changed, its number
-  given to a new descriptor, and one submission of three refused `EINVAL`, `EAGAIN` and `EBADF`.
+  queue. Only a request the kernel took is cancelled. A pass of this backend costs 4 to 7 instructions more with g++ 14
+  and 2 at most with clang 19, one of another backend none. Cases: `test-linux-internals`, each in a process of its
+  own: stopped and closed, let go, changed, its number given to a new descriptor, and one submission of three refused
+  `EINVAL`, `EAGAIN` and `EBADF`.
 
 - **A forked loop whose child cannot make its realtime timerfd again ends its run (qb Huly QB-1284).** With
   `QB_EV_USE_TIMERFD`, `ev_loop_fork` makes the timerfd again in the child and feeds its watcher. A child that could not

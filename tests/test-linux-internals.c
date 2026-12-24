@@ -2748,7 +2748,7 @@ static void refused_submission_group(void *p) {
             rq_ticks = 0;
             ev_now_update(l);
             ev_timer_init(&late, rq_tick_cb, 0.06, 0.); ev_timer_start(l, &late);
-            due = ev_at(&late);
+            due = late.at;
             bz_plan(1ULL << 0);
             ur_tfd_arms = 0;
             wait_for(&late);

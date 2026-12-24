@@ -30,7 +30,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   blocking-pass entries under Fixed), and its drain is a copy of its own. Instructions per `ev_run (loop,
   EVRUN_NOWAIT)`, v5.2.0 then now, counted with callgrind on x86-64: over a quiet descriptor 293 then 261 with g++ 14
   and 309 then 282 with clang 19; over one ready descriptor 572 then 570, and 603 then 578; over eight 2154 then 2152,
-  and 2150 then 2083. The blocking pass keeps the code it had.
+  and 2150 then 2083. The blocking pass is the same code in a function of its
+  own: 2 instructions a pass more with g++ 14, 14 with clang 19.
   Cases: `test-loops` holds a non-blocking and a blocking pass over 300 ready descriptors, more than the completion
   queue holds -- every one told again and again, no blocking pass waiting --, and `test-linux-internals` a non-blocking
   pass that begins with `IORING_SQ_TASKRUN` up, a pipe another thread made readable: it enters the kernel once and
@@ -185,7 +186,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   An errno the call does have is still the error it was, and the call is kept: `EBADF`, `EFAULT` and `EINVAL` of
   `epoll_pwait2` and of `timerfd_settime`; those and `EAGAIN`, `EBADFD`, `EBADR`, `EBUSY`, `EEXIST`, `ENOMEM`, `ENXIO`,
   `EOPNOTSUPP`, `EOWNERDEAD` and `ETIME` of `io_uring_enter`; `EFAULT` of `io_submit`, `EFAULT` and `EINVAL` of
-  `io_getevents`. A pass that is not refused costs no instruction more, on epoll and on io_uring.
+  `io_getevents`. A non-blocking pass that is not
+  refused costs no instruction more; a blocking pass costs 5 more on epoll with g++ 14 and 4 with clang 19, and 5 to 6
+  more on io_uring with clang 19: the refusal's test sits in the wait.
   Cases: `test-loops` puts a real filter on a process of its own once its loop has served -- each of the five calls,
   with `EPERM`, `ENOSYS` and `EACCES`: six timers fire in order, a pipe is told, the loop is on the backend expected --
   and one with `epoll_wait` refused too, which ends by `SIGABRT`; `test-linux-internals` makes the refusals at the

@@ -159,6 +159,15 @@ qev_test_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const
 /* the arming of the realtime timerfd (the one call with TFD_TIMER_CANCEL_ON_SET) answers tfs_errno; with ECANCELED the
    timer is armed first, as the kernel arms it when the wall clock was set since the last arming */
 static int tfs_errno, tfs_arms;
+/* and the making of a timerfd answers tfc_errno when set */
+static int tfc_errno;
+static int qev_test_timerfd_create(int clockid, int flags) {
+    if (tfc_errno) {
+        errno = tfc_errno;
+        return -1;
+    }
+    return timerfd_create(clockid, flags);
+}
 static int
 qev_test_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, struct itimerspec *old_value) {
     if (flags & TFD_TIMER_CANCEL_ON_SET) {
@@ -174,6 +183,7 @@ qev_test_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, 
     return timerfd_settime(fd, flags, new_value, old_value);
 }
 #define timerfd_settime qev_test_timerfd_settime
+#define timerfd_create  qev_test_timerfd_create
 /* io_uring_setup's answer loses the feature bits of ur_lost_features, as an older kernel gives it: the sixth word of
    struct io_uring_params. Every syscall() of ev.c passes here; all but that one are the kernel's, untouched. Two
    things are read on the way: the flags the last ring was made with (the third word), and how many times a loop
@@ -2898,6 +2908,45 @@ static void late_refusal_group(void *p) {
     SKIP("linux aio refused one of its calls once the loop is up", EV_USE_LINUXAIO ? "ev.c makes linux aio's calls through its own asm block in this build: the wrapper does not see them" : "linux aio is not compiled in");
 #endif
 
+    /* the realtime timerfd across ev_loop_fork, the child unable to make it again or to arm it (Huly QB-1284): the
+       fork's own wake found the arming refused and took a reference back for a watcher that was not started -- the
+       loop's count of active watchers one too high for good, and a run that never ended. The loop is left as one that
+       never had a timerfd: its count as before the fork, none once its periodic is stopped. */
+    if ((env_flags() & EVFLAG_NOTIMERFD) || !host_makes_timerfd())
+        SKIP("the realtime timerfd not made again after a fork", "LIBEV_FLAGS declines the timerfd, or the host makes none");
+    else {
+        static const struct { int create; int error; const char *what; } rows[] = {
+            {1, EPERM, "timerfd_create refused EPERM"}, {1, ENOSYS, "timerfd_create refused ENOSYS"}, {1, EMFILE, "timerfd_create refused EMFILE"},
+            {0, EPERM, "its arming refused EPERM"},     {0, ENOSYS, "its arming refused ENOSYS"},     {0, EMFILE, "its arming refused EMFILE"}};
+        size_t r;
+        *expected += (int) (sizeof rows / sizeof rows[0]);
+        for (r = 0; r < sizeof rows / sizeof rows[0]; ++r) {
+            ev_periodic per;
+            int         had = -3, fd = -3, active = -1, cnt = -1, cnt_after = -2, cnt_end = -2;
+            l = ev_loop_new(EVBACKEND_EPOLL | EVFLAG_NOENV);
+            if (l) {
+                ev_periodic_init(&per, per_cb, ev_now(l) + 3600., 0., 0);
+                ev_periodic_start(l, &per);
+                had = l->timerfd;
+                cnt = l->activecnt;
+                if (rows[r].create) tfc_errno = rows[r].error; else tfs_errno = rows[r].error;
+                ev_loop_fork(l);
+                ev_run(l, EVRUN_NOWAIT);
+                ev_run(l, EVRUN_NOWAIT);
+                tfc_errno = tfs_errno = 0;
+                fd        = l->timerfd;
+                active    = ev_is_active(&l->timerfd_w);
+                cnt_after = l->activecnt;
+                ev_periodic_stop(l, &per);
+                cnt_end = l->activecnt;
+                ev_loop_destroy(l);
+            }
+            snprintf(name, sizeof name, "ev_loop_fork with %s in the child: the loop has no timerfd (it had descriptor %d; now %d, its watcher active %d), its count of active watchers is what it was (%d, %d), and none once its periodic is stopped (%d): its run ends (QB-1284)",
+                     rows[r].what, had, fd, active, cnt, cnt_after, cnt_end);
+            OK(had >= 0 && fd == -1 && active == 0 && cnt == cnt_after && cnt_end == 0, name);
+        }
+    }
+
     /* the realtime timerfd: its arming refused at a wake, the loop up and counting on it */
     if ((env_flags() & EVFLAG_NOTIMERFD) || !host_makes_timerfd())
         SKIP("the realtime timerfd refused its arming once the loop is up", "LIBEV_FLAGS declines the timerfd, or the host makes none");
@@ -3300,9 +3349,9 @@ int main(void) {
        spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty-one), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 86 on a host
-       with them all (82 in the build for size, whose linux aio calls pass through ev.c's asm block), 67 without linux
-       aio, 77 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 92 on a host
+       with them all (88 in the build for size, whose linux aio calls pass through ev.c's asm block), 73 without linux
+       aio, 83 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
        needs them), one fewer of each in a build without ev_embed. A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks

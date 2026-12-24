@@ -137,6 +137,16 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
   nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
 
+- **A forked loop whose child cannot make its realtime timerfd again ends its run (qb Huly QB-1284).** With
+  `QB_EV_USE_TIMERFD`, `ev_loop_fork` makes the timerfd again in the child and feeds its watcher. A child that could not
+  make or arm it -- `timerfd_create` or `timerfd_settime` refused, or no descriptor left (`EMFILE`) -- had the fed
+  callback take a reference back for a watcher that was never started: the loop's count of active watchers stayed one
+  too high for good, and a run that should have ended never did (v5.2.0 ended it; the reference came with the entry
+  above this release's refused arming). The reference is taken back only for a started watcher. Such a child's loop
+  is one that never had a timerfd: a blocking pass is at most `MAX_BLOCKTIME` (59.743 s), so a periodic is late by at
+  most that after the wall clock is set. Cases: `test-linux-internals`, each call refused with `EPERM`, `ENOSYS` and
+  `EMFILE`.
+
 - **Windows: the pair a loop wakes itself through is not inherited by a child (qb Huly QB-1284).** The two connected
   sockets `ev_pipe ()` makes were inheritable handles: a child process created with `bInheritHandles` got both ends and
   kept the pair open after its parent's loop had ended. Each socket is made with `WSA_FLAG_NO_HANDLE_INHERIT` where

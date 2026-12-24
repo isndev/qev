@@ -39,11 +39,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 - **epoll: a pointer walks the events a wait gave (qb Huly QB-1284).** The events were read by index from the loop's
   own array: clang 19 read the array's address again and scaled the index at every event, and a pass over eight ready
-  descriptors cost it 1143 instructions where v5.2.0's cost 1138. The address is read once and a pointer walks the
+  descriptors cost it five instructions more than v5.2.0's. The address is read once and a pointer walks the
   events, entered only when the wait gave some. Instructions per `ev_run (loop, EVRUN_NOWAIT)`, v5.2.0 then now, over
   a quiet descriptor, one ready, eight ready, one timer due and eight due, counted with callgrind on x86-64: clang 19,
-  332 then 331, 438 then 437, 1138 then 1116, 446 then 445, 1583 then 1582; g++ 14, 318 then 316, 431 then 426, 1166
-  then 1140, 437 then 435, 1638 then 1636. With g++ a pass with no event costs two instructions more than the indexed
+  327 then 327, 433 then 433, 1133 then 1112, 441 then 441, 1578 then 1578; g++ 14, 312 then 310, 425 then 420, 1160
+  then 1134, 431 then 429, 1632 then 1630. With g++ a pass with no event costs two instructions more than the indexed
   walk did -- it keeps the wait's timeout on the stack across the pass -- and a pass over eight ready six fewer.
 
 - **Updating the events watched on a descriptor takes a shorter path (Huly QB-1284).** When there is room in
@@ -300,7 +300,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   as it was. `test-linux-internals` holds it (`epoll_ctl` refusing a pipe with ENOSPC beside a 0.5 s timer; on
   io_uring, a closed descriptor read as such under a reify that had still to change it). With it, the wait for the
   deadline and the refused calls (the entries of the same tickets), a blocking pass over one ready descriptor costs 28
-  instructions more than v5.2.0's on epoll with g++ 14 and 37 with clang 19, 32 and 24 on io_uring.
+  instructions more than v5.2.0's on epoll with g++ 14 and 21 with clang 19, 32 and 24 on io_uring.
 - **A watcher its `EV_ERROR` callback starts again is asked for again (qb Huly QB-1283).** `fd_kill` stops a refused
   descriptor's watchers and feeds them `EV_ERROR`; one the callback starts again with `ev_io_start` alone -- the same
   descriptor, the same events -- left the next `fd_reify` nothing that changed, and `backend_modify` was never called

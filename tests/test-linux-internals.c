@@ -180,6 +180,8 @@ qev_test_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, 
    entered the kernel for completions (io_uring_enter with IORING_ENTER_GETEVENTS, its fourth argument's first bit). */
 static unsigned ur_lost_features, ur_ring_flags;
 static int      ur_getevents;
+/* and the most a submission asked the kernel to take, since it was last set to 0 */
+static long ur_most_asked;
 /* and a submission -- io_uring_enter with something to submit and no flag -- is refused EBUSY when its place among the
    submissions made since the plan was set is a bit of the plan: what Linux 5.6 to 5.12 answer while completions that
    overflowed the queue wait for room in it. A submission made again after a refusal takes the next place. */
@@ -200,6 +202,8 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
     }
 #endif
 #ifdef SYS_io_uring_enter
+    if (nr == SYS_io_uring_enter && b > ur_most_asked)
+        ur_most_asked = b;
     if (nr == SYS_io_uring_enter && lf_refuses(LF_ENTER))
         return -1;
 #endif
@@ -2491,7 +2495,7 @@ static void late_refusal_group(void *p) {
     if (!host_gives_iouring())
         SKIP("io_uring refused one of its calls once the loop is up", "the kernel, or a filter, gives no ring here");
     else {
-        *expected += 13;
+        *expected += 14;
         /* io_uring_enter, then the timerfd's arming, refused in the passes of a quiet loop over six timers */
         for (f = 0; f < 3; ++f) {
             int const       kind   = f < 2 ? LF_ENTER : LF_RING_TFD;
@@ -2566,6 +2570,32 @@ static void late_refusal_group(void *p) {
             lf_end(l);
             if (dn_fd >= 0)
                 close(dn_fd);
+        }
+        /* the timerfd's arming alone refused, eight entries waiting in the submission ring: the ring is emptied and
+           nothing is counted to submit, so that the reify that follows, with more changes than the ring holds, asks
+           the kernel for no more than the ring's entries at its flush -- io_uring_enter itself is let through */
+        {
+            ev_timer t;
+            unsigned ring = 0, counted = 99;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && bz_watch(l, 8, 0);
+            took = -1.;
+            if (ok) {
+                ring = l->iouring_sq_ring_entries;
+                lf_set(LF_RING_TFD, EPERM, 0, 0);
+                ev_now_update(l);
+                ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
+                ev_run(l, EVRUN_ONCE); /* eight polls to submit, the arming refused before they are: no wait */
+                ev_timer_stop(l, &t);
+                counted       = l->iouring_to_submit;
+                ur_most_asked = 0;
+                ok            = bz_watch(l, 70, 0); /* the next reify fills the ring and flushes it */
+                took          = lf_told_within(l, 40);
+            }
+            snprintf(name, sizeof name, "the arming of io_uring's timerfd refused EPERM with eight entries in the submission ring: the ring emptied, nothing is counted to submit (%u), and the reify of seventy more descriptors asks the kernel for no more than the ring's %u entries at its flush (the most asked: %ld); the loop goes on as an epoll loop (backend %u), a pipe written is told (in %.3f s), no error (%d; QB-1284)",
+                     counted, ring, ur_most_asked, l ? ev_backend(l) : 0, took, rq_syserrs);
+            OK(ok && counted == 0 && ring > 0 && ur_most_asked > 0 && ur_most_asked <= (long) ring && ev_backend(l) == EVBACKEND_EPOLL && took >= 0. && rq_syserrs == 0, name);
+            lf_end(l);
         }
         /* in a blocking pass's own submission: eight quiet descriptors, nothing to wake the pass but its timer */
         {
@@ -3246,12 +3276,12 @@ int main(void) {
     /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, the calls a loop asks once
        (fifteen: epoll_pwait2's question seven, the realtime timerfd's arming five, the ring and the ring without its
        overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), the
-       spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty), three linux aio checks, one epoll
+       spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty-one), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 85 on a host
-       with them all (81 in the build for size, whose linux aio calls pass through ev.c's asm block), 66 without linux
-       aio, 76 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 86 on a host
+       with them all (82 in the build for size, whose linux aio calls pass through ev.c's asm block), 67 without linux
+       aio, 77 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
        io_uring or the clock syscall needs
        them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never

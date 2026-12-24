@@ -92,7 +92,7 @@ qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
 /* A seccomp filter put on the process once its loops are up, made here (Huly QB-1284): each kind of call below answers
    its errno once that many calls of the kind were let through, and from then on -- a filter stays --, or once only: a
    failure of the call's own. test-loops puts a real filter on a process of its own. */
-enum { LF_PWAIT2, LF_EPOLL_WAIT, LF_EPOLL_CREATE, LF_ENTER, LF_RING_TFD, LF_AIO_SUBMIT, LF_AIO_GETEVENTS, LF_GETEVENTS, LF_KINDS };
+enum { LF_PWAIT2, LF_EPOLL_WAIT, LF_EPOLL_CREATE, LF_ENTER, LF_RING_TFD, LF_AIO_SUBMIT, LF_AIO_GETEVENTS, LF_GETEVENTS, LF_AIO_SETUP, LF_POLL, LF_KINDS };
 static int lf_errno[LF_KINDS], lf_after[LF_KINDS], lf_once[LF_KINDS], lf_seen[LF_KINDS], lf_given[LF_KINDS];
 static int lf_refuses(int kind) {
     if (!lf_errno[kind] || lf_seen[kind]++ < lf_after[kind])
@@ -112,6 +112,9 @@ static int  qev_test_epoll_create1(int flags) { return lf_refuses(LF_EPOLL_CREAT
 static int  qev_test_epoll_create(int size) { return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create(size); }
 #define epoll_create1 qev_test_epoll_create1
 #define epoll_create  qev_test_epoll_create
+#include <poll.h>
+static int qev_test_poll(struct pollfd *fds, nfds_t n, int timeout) { return lf_refuses(LF_POLL) ? -1 : poll(fds, n, timeout); }
+#define poll qev_test_poll
 static int ew_write_fd = -1;
 static int
 qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout) {
@@ -217,6 +220,10 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
     if (nr == SYS_io_uring_enter && lf_refuses(LF_ENTER))
         return -1;
     if (nr == SYS_io_uring_enter && (d & 1) && lf_refuses(LF_GETEVENTS)) /* the form that asks for the backlog, alone */
+        return -1;
+#endif
+#ifdef SYS_io_setup
+    if (nr == SYS_io_setup && lf_refuses(LF_AIO_SETUP))
         return -1;
 #endif
 #ifdef SYS_io_submit
@@ -3058,6 +3065,64 @@ static void getevents_refused_group(void *p) {
             free(ws);
             free(fds);
         }
+
+    /* a refused call is met wherever the backend makes it: poll(2) on the ring at a blocking pass with nothing in the
+       queue ended the process; the loop goes on as an epoll loop */
+    for (a = 1; a < sizeof answers / sizeof answers[0]; ++a) {
+        struct ev_loop *l    = lf_loop(EVBACKEND_IOURING);
+        int const       ok   = l && bz_watch(l, 1, 0);
+        ev_tstamp       took = -1.;
+        ++*expected;
+        if (ok) {
+            ev_run(l, EVRUN_NOWAIT);
+            lf_set(LF_POLL, answers[a].error, 0, 0);
+            (void) rq_timer_fires(l); /* blocking passes over a 20 ms timer, nothing in the queue: poll(2) is made */
+            took = lf_told_within(l, 0);
+        }
+        snprintf(name, sizeof name, "io_uring: poll(2) on the ring %s at a blocking pass: the loop goes on as an epoll loop (backend %u), a pipe written is told (in %.3f s), refused %d time(s), no error (%d; QB-1284)",
+                 answers[a].name, l ? ev_backend(l) : 0, took, lf_given[LF_POLL], rq_syserrs);
+        OK(ok && ev_backend(l) == EVBACKEND_EPOLL && took >= 0. && lf_given[LF_POLL] == 1 && rq_syserrs == 0, name);
+        lf_end(l);
+    }
+#if EV_USE_LINUXAIO && !defined(ev_syscall)
+    if (!aio_offered())
+        SKIP("linux aio: io_setup refused in a forked child, and its question interrupted without end", "the kernel is older than 4.19, or refuses io_setup a loop's fifteen events");
+    else {
+        struct ev_loop *l;
+        int             left;
+        /* the child of a linux aio loop that gets no context goes on as an epoll loop: it ended the process */
+        for (a = 1; a < sizeof answers / sizeof answers[0]; ++a) {
+            int       active = -1, ok;
+            ev_tstamp took = -1.;
+            ++*expected;
+            l  = lf_loop(EVBACKEND_LINUXAIO);
+            ok = l && ev_backend(l) == EVBACKEND_LINUXAIO && bz_watch(l, 2, 0);
+            if (ok) {
+                ev_run(l, EVRUN_NOWAIT);
+                active = l->activecnt;
+                lf_set(LF_AIO_SETUP, answers[a].error, 0, 0);
+                ev_loop_fork(l);
+                took = lf_told_within(l, 1);
+            }
+            snprintf(name, sizeof name, "linux aio: io_setup %s in the child of ev_loop_fork: the loop goes on as an epoll loop (backend %u), its count of active watchers kept (%d, %d), a pipe written is told (in %.3f s), no error (%d; QB-1284)",
+                     answers[a].name, l ? ev_backend(l) : 0, active, l ? l->activecnt : -2, took, rq_syserrs);
+            OK(ok && ev_backend(l) == EVBACKEND_EPOLL && active == l->activecnt && took >= 0. && rq_syserrs == 0, name);
+            lf_end(l);
+        }
+        /* the backend's question as a loop comes up, interrupted without end -- a filter that answers EINTR --: asked
+           a bounded number of times, then the loop takes the next backend; its creation never returned */
+        ++*expected;
+        aio_asked_interrupted = 1 << 30;
+        l                     = ev_loop_new(EVBACKEND_LINUXAIO | EVBACKEND_EPOLL | EVFLAG_NOENV);
+        left                  = aio_asked_interrupted;
+        aio_asked_interrupted = 0;
+        snprintf(name, sizeof name, "linux aio: its question interrupted without end as the loop comes up is asked %d times, then the loop takes epoll (backend %u; QB-1284)",
+                 (1 << 30) - left, l ? ev_backend(l) : 0);
+        OK(l && ev_backend(l) == EVBACKEND_EPOLL && (1 << 30) - left <= 16, name);
+        if (l)
+            ev_loop_destroy(l);
+    }
+#endif
 }
 
 /* The groups whose loops are made with ev_loop_new(EVFLAG_AUTO) -- io_uring loops under LIBEV_FLAGS=128 --: the
@@ -3431,9 +3496,9 @@ int main(void) {
        spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty-one), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 101 on a host
-       with them all (97 in the build for size, whose linux aio calls pass through ev.c's asm block), 82 without linux
-       aio, 92 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 106 on a host
+       with them all (99 in the build for size, whose linux aio calls pass through ev.c's asm block), 84 without linux
+       aio, 97 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
        needs them), one fewer of each in a build without ev_embed. A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks

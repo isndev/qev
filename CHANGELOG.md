@@ -149,6 +149,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   overflow path alone. Cases: `test-linux-internals`, 129, 300 and 1000 ready descriptors whose handlers stop their
   watchers, the entry refused `EPERM` and `ENOSYS`: all told, the processor time of the second under 50 ms; let
   through, the loop stays an io_uring loop.
+  A refused call is now met wherever the backend makes it: `poll(2)` on the ring, refused at a blocking pass, and
+  `io_setup`, refused in the child of a linux aio loop across `ev_loop_fork`, both ended the process, and both loops
+  now go on as epoll loops; the linux aio backend's question as a loop comes up, interrupted without end by a filter
+  that answers `EINTR`, is asked sixteen times at most, where the creation of the loop never returned. What still
+  ends the process, as in v5.2.0, because there is no older path to go to: `epoll_wait`, `epoll_create1`, `epoll_ctl`,
+  `eventfd2` and `pipe2` refused.
 
 - **A forked loop whose child cannot make its realtime timerfd again ends its run (qb Huly QB-1284).** With
   `QB_EV_USE_TIMERFD`, `ev_loop_fork` makes the timerfd again in the child and feeds its watcher. A child that could not

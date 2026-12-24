@@ -21,6 +21,22 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Changed
 
+- **An io_uring non-blocking pass over a quiet ring calls nothing (qb Huly QB-1284).** The backend makes its
+  non-blocking pass -- `EVRUN_NOWAIT`, and every pass that already has something to invoke -- and its blocking pass in
+  two functions. The non-blocking one submits what is pending with its `io_uring_enter` in line, tests the completion
+  queue itself and calls the drain only when the queue holds something, then asks for what the kernel holds back when
+  the ring says so (`IORING_SQ_CQ_OVERFLOW`, `IORING_SQ_TASKRUN`), as before. It has no deadline, counts nothing of what
+  its completions told and does not tell the deadline timerfd's apart: only a blocking pass reads those (see the
+  blocking-pass entries under Fixed), and its drain is a copy of its own. Instructions per `ev_run (loop,
+  EVRUN_NOWAIT)`, v5.2.0 then now, counted with callgrind on x86-64: over a quiet descriptor 293 then 261 with g++ 14
+  and 309 then 282 with clang 19; over one ready descriptor 572 then 570, and 603 then 583; over eight 2154 then 2152,
+  and 2150 then 2123. The blocking pass keeps the code it had.
+  Cases: `test-loops` holds a non-blocking and a blocking pass over 300 ready descriptors, more than the completion
+  queue holds -- every one told again and again, no blocking pass waiting -- on Linux 5.13 or later (before it the
+  kernel refuses a submission while that backlog stands), and `test-linux-internals` a non-blocking pass that begins
+  with `IORING_SQ_TASKRUN` up, a pipe another thread made readable: it enters the kernel once and tells the pipe before
+  it returns, where passes over a quiet pipe never enter.
+
 - **Updating the events watched on a descriptor takes a shorter path (Huly QB-1284).** When there is room in
   the change list, the loop appends the descriptor directly. Only a full list takes the separate allocation path.
   Watcher masks, pending events and the backend update order stay the same.

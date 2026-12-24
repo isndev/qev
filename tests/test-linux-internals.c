@@ -147,8 +147,11 @@ qev_test_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, 
 }
 #define timerfd_settime qev_test_timerfd_settime
 /* io_uring_setup's answer loses the feature bits of ur_lost_features, as an older kernel gives it: the sixth word of
-   struct io_uring_params. Every syscall() of ev.c passes here; all but that one are the kernel's, untouched. */
-static unsigned ur_lost_features;
+   struct io_uring_params. Every syscall() of ev.c passes here; all but that one are the kernel's, untouched. Two
+   things are read on the way: the flags the last ring was made with (the third word), and how many times a loop
+   entered the kernel for completions (io_uring_enter with IORING_ENTER_GETEVENTS, its fourth argument's first bit). */
+static unsigned ur_lost_features, ur_ring_flags;
+static int      ur_getevents;
 /* and linux aio's question as it comes up -- io_getevents for nothing -- answers EINTR that many times first, as the
    kernel answers it when a signal is pending and it has no event to give (where ev.c makes the call through here: not
    through its own asm block) */
@@ -164,7 +167,15 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
     }
 #endif
     r = syscall(nr, a, b, c, d, e, f);
+#ifdef SYS_io_uring_enter
+    if (nr == SYS_io_uring_enter && (d & 1))
+        ++ur_getevents;
+#endif
 #ifdef SYS_io_uring_setup
+    if (nr == SYS_io_uring_setup && r >= 0) {
+        unsigned *volatile made = (unsigned *) b; /* through a volatile, as below */
+        ur_ring_flags = made[2];
+    }
     if (nr == SYS_io_uring_setup && r >= 0 && ur_lost_features) {
         /* through a volatile: a copy of this function the compiler makes for another call's constant second argument
            does not read that constant as an address */
@@ -1883,6 +1894,109 @@ static void refused_calls_group(void *p) {
 #endif
 }
 
+/* ---- io_uring: a loop that spins non-blocking passes enters the kernel for what waits on it (Huly QB-1284) ----
+   A ring made with COOP_TASKRUN gets no interrupt for a completion: the kernel leaves it as work for the loop's
+   thread to run when that thread next enters the kernel, and says so in the ring (IORING_SQ_TASKRUN). A quiet
+   non-blocking pass makes no system call, so a loop that spins on such passes enters the kernel only when it reads
+   that flag -- one io_uring_enter(GETEVENTS), and the drain that follows tells the descriptor in the same pass --;
+   without it the descriptor is told at the scheduler's next tick, milliseconds later (qev QB-81). The non-blocking
+   pass has this in its own code since it was split from the blocking one.
+   Another thread makes a watched pipe readable while this one spins. The witness is a pass that BEGINS with the flag
+   up: it must enter once and tell the pipe before it returns. A pass told with the flag never seen up witnesses
+   nothing -- the thread was off its processor when the pipe was written, or was taken off it right after, and the
+   kernel ran the work as it came back, which a loaded host does half the time --, and the case is made again, sixty
+   times at most. A pass that began with the flag up and told nothing is the defect, at once.
+   Sixty tries without one such pass say nothing of the loop -- one processor for both threads, where the writer runs
+   only while the spinner is off it, or a tool that runs one thread at a time -- and the case is a skip there.
+   Returns 1 for a witness, 0 for the defect, -1 with no io_uring loop, no pipe or no thread, -2 when the ring was made
+   without COOP_TASKRUN (a kernel before 5.19: its completions interrupt), -4 when sixty tries witnessed nothing;
+   *tries, *quiet (the entries for completions a hundred passes over the quiet pipe made: none) and *entered say how. */
+static int   tr_told;
+static void  tr_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; (void) r; ++tr_told; }
+static void *tr_writer(void *p) {
+    msleep(5);
+    return write(*(int *) p, "x", 1) == 1 ? p : NULL;
+}
+static int spinning_loop_enters_for_task_work(int *tries, int *quiet, int *entered) {
+    int verdict = -4;
+    *quiet = *entered = 0;
+    for (*tries = 1; *tries <= 60 && verdict == -4; ++*tries) {
+        struct ev_loop *l = loop_on(EVBACKEND_IOURING);
+        int             fds[2], i;
+        ev_io           w;
+        pthread_t       t;
+        ev_tstamp       until;
+        if (!l)
+            return -1;
+        if (!(ur_ring_flags & (1u << 8))) { /* IORING_SETUP_COOP_TASKRUN */
+            ev_loop_destroy(l);
+            return -2;
+        }
+        if (pipe(fds) != 0) {
+            ev_loop_destroy(l);
+            return -1;
+        }
+        tr_told = 0;
+        ev_io_init(&w, tr_io_cb, fds[0], EV_READ); ev_io_start(l, &w);
+        ev_run(l, EVRUN_NOWAIT); /* its poll submitted */
+        ur_getevents = 0;
+        for (i = 0; i < 100; ++i)
+            ev_run(l, EVRUN_NOWAIT);
+        *quiet += ur_getevents;
+        if (pthread_create(&t, NULL, tr_writer, &fds[1]) != 0) {
+            ev_io_stop(l, &w);
+            ev_loop_destroy(l);
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
+        until = ev_time() + 5.;
+        while (!tr_told && ev_time() < until) {
+            int const up     = (*l->iouring_sq_flags & IORING_SQ_TASKRUN) != 0;
+            int const before = ur_getevents;
+            ev_run(l, EVRUN_NOWAIT);
+            if (up) {
+                *entered = ur_getevents - before;
+                if (!tr_told)
+                    verdict = 0; /* it began with work waiting on it and told nothing */
+                else if (*entered >= 1)
+                    verdict = 1;
+                break; /* told without an entry: the kernel ran the work between the read above and the pass */
+            }
+        }
+        pthread_join(t, NULL);
+        ev_io_stop(l, &w);
+        ev_loop_destroy(l);
+        close(fds[0]);
+        close(fds[1]);
+    }
+    --*tries;
+    return verdict;
+}
+static void spinning_loop_group(void *p) {
+    int *const expected = (int *) p;
+    int        tries = 0, quiet = 0, entered = 0;
+    char       name[400];
+    int const  r = host_gives_iouring() ? spinning_loop_enters_for_task_work(&tries, &quiet, &entered) : -3;
+    if (r == -3)
+        SKIP("a spinning io_uring loop enters the kernel for what waits on it", "the kernel, or a filter, gives no ring here");
+    else if (r == -2)
+        SKIP("a spinning io_uring loop enters the kernel for what waits on it", "the ring is made without COOP_TASKRUN here (Linux before 5.19): its completions interrupt the loop");
+    else {
+        *expected += 1;
+        OK(quiet == 0, "non-blocking io_uring passes over a quiet pipe never enter the kernel for completions");
+        if (r == -4)
+            SKIP("a non-blocking io_uring pass that begins with work waiting on its thread enters the kernel for it",
+                 "in sixty tries no pass began with IORING_SQ_TASKRUN up: the kernel ran the work first every time (one processor for both threads, or a tool that runs one thread at a time)");
+        else {
+            *expected += 1;
+            snprintf(name, sizeof name, "a non-blocking io_uring pass that begins with work waiting on its thread (IORING_SQ_TASKRUN up: a pipe another thread made readable) enters the kernel for it and tells the pipe before it returns (%d entr%s, witnessed at try %d of 60 at most%s; QB-1284)",
+                     entered, entered == 1 ? "y" : "ies", tries, r == -1 ? "; no io_uring loop, pipe or thread" : r == 0 ? "; that pass told nothing" : "");
+            OK(r == 1, name);
+        }
+    }
+}
+
 /* The groups whose loops are made with ev_loop_new(EVFLAG_AUTO) -- io_uring loops under LIBEV_FLAGS=128 --: the
    environment's probe, the timerfd's two groups and inotify's, run on a thread of their own (on_own_thread). */
 static void auto_loop_groups(void *p) {
@@ -2007,6 +2121,7 @@ int main(void) {
 
     on_own_thread(auto_loop_groups, &expected, "the timerfd and inotify groups");
     on_own_thread(refused_calls_group, &expected, "the calls a loop asks once before it counts on them");
+    on_own_thread(spinning_loop_group, &expected, "a spinning io_uring loop and the work that waits on it");
 
     {
         unsigned count = 9;
@@ -2246,13 +2361,13 @@ int main(void) {
     printf("\n== linux-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
     /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, the calls a loop asks once
        (fifteen: epoll_pwait2's question seven, the realtime timerfd's arming five, the ring and the ring without its
-       overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), three
-       linux aio checks, one epoll
+       overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), the
+       spinning io_uring loop (two), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 57 on a host
-       with them all (56 in the build for size, whose linux aio calls pass through ev.c's asm block), 41 without linux
-       aio, 48 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 59 on a host
+       with them all (58 in the build for size, whose linux aio calls pass through ev.c's asm block), 43 without linux
+       aio, 50 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
        io_uring or the clock syscall needs
        them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never

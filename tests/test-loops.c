@@ -45,6 +45,9 @@ static void msleep(int ms) { Sleep((DWORD) ms); }
 #endif
 #if defined(__linux__) && EV_USE_LINUXAIO
 # include <linux/aio_abi.h>
+# include <sys/syscall.h>
+#endif
+#ifdef __linux__
 # include <sys/resource.h>
 # include <sys/syscall.h>
 #endif
@@ -2100,6 +2103,84 @@ static void test_iouring_blocking_timer(void) {
     ev_loop_destroy(l);
 }
 
+/* ---- io_uring: non-blocking passes over more ready descriptors than the completion queue holds (QB-1284) ----
+   The ring has 64 submission entries and a completion queue of twice that. With 300 descriptors ready at once their
+   completions overflow it: the kernel keeps the surplus aside, raises IORING_SQ_CQ_OVERFLOW, and from then on every
+   completion joins that backlog until an io_uring_enter(GETEVENTS) brings it into the ring. The loop wakes through
+   poll(2) on the ring and never enters for completions, so the pass asks for them itself when the flag is up -- the
+   non-blocking pass in its own code since it was split from the blocking one. Without that, the first 128 descriptors
+   are told once and nobody is told again. Each descriptor stays ready (its byte is left in the pipe): after fifty
+   passes every one of the 300 has been told several times. The blocking pass asks the same way, in its own code:
+   fifty EVRUN_ONCE passes then tell every descriptor again, and the 50 ms timer beside them never fires: none waited.
+   Linux 5.6 to 5.12 refuse a submission while such a backlog stands (EBUSY from io_uring_enter, until the queue is
+   read), which this backend takes for fatal: the case is not made there. The kernel is asked by a ring of the case's
+   own: IORING_FEAT_RSRC_TAGS came with 5.13, the first release that submits whatever the backlog. */
+#define OV_FDS 300
+static int ov_hits[OV_FDS];
+static void ov_cb(struct ev_loop *l, ev_io *w, int r) { (void)l; (void)r; ++*(int *) w->data; }
+/* the feature word of a ring the kernel gives here, 0 with none */
+static unsigned ov_ring_features(void) {
+#ifdef SYS_io_uring_setup
+    unsigned params[30]; /* struct io_uring_params: 120 octets; features is its sixth word */
+    int      ring;
+    memset(params, 0, sizeof params);
+    ring = (int) syscall(SYS_io_uring_setup, 64, params);
+    if (ring < 0) return 0;
+    close(ring);
+    return params[5];
+#else
+    return 0;
+#endif
+}
+static void test_iouring_nowait_overflow(void) {
+    const char *name = "io_uring: fifty non-blocking passes over 300 ready descriptors, more than the completion queue holds, tell every one of them at least five times (QB-1284)";
+    const char *wait = "io_uring: fifty blocking passes over the same 300 tell every one of them at least five times, and the 50 ms timer beside them never fires (QB-1284)";
+    static ev_io w[OV_FDS]; static int fds[OV_FDS][2];
+    struct ev_loop *l; struct rlimit rl; int i, n = 0, least, most, pass; ev_timer t; ev_tstamp t0, took;
+    if (!(ev_supported_backends() & EVBACKEND_IOURING)) { SKIP(name, "io_uring not compiled in"); SKIP(wait, "io_uring not compiled in"); return; }
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (rlim_t) (2 * OV_FDS + 64) > rl.rlim_cur) { SKIP(name, "not enough descriptors for 300 pipes"); SKIP(wait, "not enough descriptors for 300 pipes"); return; }
+    if (!(ov_ring_features() & (1u << 10))) { /* IORING_FEAT_RSRC_TAGS */
+        SKIP(name, "the kernel gives no ring, or refuses a submission while completions that overflowed wait (Linux 5.6 to 5.12)");
+        SKIP(wait, "the kernel gives no ring, or refuses a submission while completions that overflowed wait (Linux 5.6 to 5.12)");
+        return;
+    }
+    l = ev_loop_new(EVBACKEND_IOURING);
+    if (!l) { SKIP(name, "io_uring unavailable at runtime"); SKIP(wait, "io_uring unavailable at runtime"); return; }
+    for (i = 0; i < OV_FDS; ++i) {
+        if (pipe(fds[i]) != 0) break;
+        if (write(fds[i][1], "x", 1) != 1) { close(fds[i][0]); close(fds[i][1]); break; }
+        ov_hits[i] = 0;
+        ev_io_init(&w[i], ov_cb, fds[i][0], EV_READ); w[i].data = &ov_hits[i];
+        ev_io_start(l, &w[i]);
+        ++n;
+    }
+    if (n == OV_FDS) {
+        for (pass = 0; pass < 50; ++pass) ev_run(l, EVRUN_NOWAIT);
+        least = most = ov_hits[0];
+        for (i = 1; i < OV_FDS; ++i) { if (ov_hits[i] < least) least = ov_hits[i]; if (ov_hits[i] > most) most = ov_hits[i]; }
+        printf("        300 ready descriptors under io_uring, fifty non-blocking passes: each told between %d and %d times\n", least, most);
+        OK(least >= 5, name);
+        for (i = 0; i < OV_FDS; ++i) ov_hits[i] = 0;
+        tick_fired = 0;
+        t0 = ev_time();
+        for (pass = 0; pass < 50; ++pass) {
+            ev_timer_init(&t, tick_cb, 0.05, 0.0); ev_timer_start(l, &t);
+            ev_run(l, EVRUN_ONCE);
+            ev_timer_stop(l, &t);
+        }
+        took  = ev_time() - t0;
+        least = most = ov_hits[0];
+        for (i = 1; i < OV_FDS; ++i) { if (ov_hits[i] < least) least = ov_hits[i]; if (ov_hits[i] > most) most = ov_hits[i]; }
+        printf("        fifty blocking passes, a 50 ms timer beside them: each told between %d and %d times, the timer fired %d time(s), in %.3f s\n", least, most, tick_fired, took);
+        OK(least >= 5 && tick_fired == 0, wait);
+    } else {
+        SKIP(name, "300 pipes could not be made");
+        SKIP(wait, "300 pipes could not be made");
+    }
+    for (i = 0; i < n; ++i) { ev_io_stop(l, &w[i]); close(fds[i][0]); close(fds[i][1]); }
+    ev_loop_destroy(l);
+}
+
 /* ---- epoll: a blocking wait under a millisecond is honoured under a millisecond (QB-196) ---- */
 /* epoll_wait takes whole milliseconds and libev rounds UP, so a blocking run over a 200 us timer
  * slept a full millisecond on this backend: measured in qb's core, a 100 us timer on a parked
@@ -2777,6 +2858,7 @@ int main(void) {
 #ifdef __linux__
     on_own_thread_case(test_iouring_quiet_nowait, "io_uring: a quiet NOWAIT pass");
     on_own_thread_case(test_iouring_blocking_timer, "io_uring: a blocking pass and its timer");
+    on_own_thread_case(test_iouring_nowait_overflow, "io_uring: non-blocking passes over a completion queue that overflows");
     test_epoll_ns_wait();
     on_own_thread_case(test_iouring_fd_zero, "io_uring: descriptor 0");
     on_own_thread_case(test_iouring_thread_handoff, "io_uring: a loop handed between threads");

@@ -2144,6 +2144,7 @@ static void test_iouring_nowait_overflow(void) {
         tick_fired = 0;
         t0 = ev_time();
         for (pass = 0; pass < 50; ++pass) {
+            ev_now_update(l); /* armed from now, not from the loop's last pass */
             ev_timer_init(&t, tick_cb, 0.05, 0.0); ev_timer_start(l, &t);
             ev_run(l, EVRUN_ONCE);
             ev_timer_stop(l, &t);

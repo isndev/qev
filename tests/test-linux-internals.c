@@ -1759,6 +1759,7 @@ static int rq_timer_fires(struct ev_loop *l) {
     ev_timer t;
     int      i;
     rq_ticks = 0;
+    ev_now_update(l); /* armed from now, not from the loop's last pass */
     ev_timer_init(&t, rq_tick_cb, 0.02, 0.); ev_timer_start(l, &t);
     for (i = 0; i < 10 && !rq_ticks; ++i)
         ev_run(l, EVRUN_ONCE);
@@ -1831,6 +1832,7 @@ static void refused_calls_group(void *p) {
         pw_wait_errno = EBADF;
         waits         = pw_waits;
         fired         = rq_timer_fires(l);
+        pw_wait_errno = 0; /* the plant taken back: left unmet, it would answer a wait of the next case */
         ev_set_syserr_cb(0);
         snprintf(name, sizeof name, "epoll_pwait2 worked at the loop's question and one later wait through it fails EBADF: an error as it was (ev_syserr %d time(s), \"%s\"), the loop keeps the call (%d) and waits through it again (%d more calls)",
                  rq_syserrs, rq_syserr_last, l->epoll_have_pwait2, pw_waits - waits);
@@ -2364,18 +2366,22 @@ static void lf_end(struct ev_loop *l) {
     if (l)
         bz_end(l);
 }
-/* one byte on that pipe, then blocking passes for a quarter of a second at most, a half-second timer beside them:
-   how long until its watcher was told once more; -1 when it was not */
+/* one byte on that pipe, then blocking passes until its watcher is told once more -- the condition, not a time:
+   sixty-four passes at most, each over a half-second timer armed afresh --: how long it took; -1 when it was not */
 static ev_tstamp lf_told_within(struct ev_loop *l, int pipe_no) {
     ev_timer        t;
     ev_tstamp const began = ev_time();
     int const       hits  = bz_hits[pipe_no];
     ev_tstamp       took  = -1.;
+    int             passes;
     if (write(bz_fds[pipe_no][1], "x", 1) != 1)
         return -1.;
     ev_now_update(l);
     ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
-    while (ev_time() - began < 0.25) {
+    for (passes = 0; passes < 64; ++passes) {
+        ev_timer_stop(l, &t);
+        ev_now_update(l);
+        ev_timer_set(&t, 0.5, 0.); ev_timer_start(l, &t);
         ev_run(l, EVRUN_ONCE);
         if (bz_hits[pipe_no] > hits) {
             took = ev_time() - began;
@@ -2853,6 +2859,16 @@ static void late_refusal_group(void *p) {
                         took = -1.;
                     else if (more > took)
                         took = more;
+                }
+                /* io_getevents is made only by a blocking pass that finds nothing in the ring: waited for, not
+                   assumed -- passes over a 2 ms timer until the refusal was met */
+                for (i = 0; i < 50 && !lf_given[kind]; ++i) {
+                    ev_timer t;
+                    lf_after[kind] = 0;
+                    ev_now_update(l);
+                    ev_timer_init(&t, rq_tick_cb, 0.002, 0.); ev_timer_start(l, &t);
+                    ev_run(l, EVRUN_ONCE);
+                    ev_timer_stop(l, &t);
                 }
                 after = l->activecnt;
             }

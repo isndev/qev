@@ -92,7 +92,7 @@ qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
 /* A seccomp filter put on the process once its loops are up, made here (Huly QB-1284): each kind of call below answers
    its errno once that many calls of the kind were let through, and from then on -- a filter stays --, or once only: a
    failure of the call's own. test-loops puts a real filter on a process of its own. */
-enum { LF_PWAIT2, LF_EPOLL_WAIT, LF_EPOLL_CREATE, LF_ENTER, LF_RING_TFD, LF_AIO_SUBMIT, LF_AIO_GETEVENTS, LF_KINDS };
+enum { LF_PWAIT2, LF_EPOLL_WAIT, LF_EPOLL_CREATE, LF_ENTER, LF_RING_TFD, LF_AIO_SUBMIT, LF_AIO_GETEVENTS, LF_GETEVENTS, LF_KINDS };
 static int lf_errno[LF_KINDS], lf_after[LF_KINDS], lf_once[LF_KINDS], lf_seen[LF_KINDS], lf_given[LF_KINDS];
 static int lf_refuses(int kind) {
     if (!lf_errno[kind] || lf_seen[kind]++ < lf_after[kind])
@@ -215,6 +215,8 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
     if (nr == SYS_io_uring_enter && b > ur_most_asked)
         ur_most_asked = b;
     if (nr == SYS_io_uring_enter && lf_refuses(LF_ENTER))
+        return -1;
+    if (nr == SYS_io_uring_enter && (d & 1) && lf_refuses(LF_GETEVENTS)) /* the form that asks for the backlog, alone */
         return -1;
 #endif
 #ifdef SYS_io_submit
@@ -2979,6 +2981,85 @@ static void late_refusal_group(void *p) {
     }
 }
 
+/* ---- io_uring: the entry that asks for the backlog is refused (Huly QB-1284) ----
+   More completions at once than the queue holds: the kernel keeps the rest, and gives them when the loop enters it for
+   them (IORING_ENTER_GETEVENTS). That entry's answer was not read. Refused -- the one form of the call a filter can
+   tell apart --, with handlers that stop their watchers (nothing is submitted again that would meet a refusal): the
+   backlog stayed in the kernel, the ring's descriptor stayed readable, and the blocking pass went round until its
+   deadline, pass after pass: 128 of the descriptors told for good and a processor burnt. The refusal is noted there as
+   anywhere, the pass ends, and the loop goes on as an epoll loop: every descriptor still watched is armed again and
+   told. One second of blocking passes: every descriptor told, the backend, the processor time of the thread. */
+static int  gb_told;
+static void gb_cb(struct ev_loop *l, ev_io *w, int r) { (void) r; ++gb_told; ev_io_stop(l, w); }
+static void getevents_refused_group(void *p) {
+    int *const expected = (int *) p;
+    static const int sizes[] = {129, 300, 1000};
+    static const struct { int error; const char *name; } answers[] = {{0, "let through"}, {EPERM, "refused EPERM"}, {ENOSYS, "refused ENOSYS"}};
+    struct rlimit rl;
+    size_t        s, a;
+    char          name[420];
+
+    if (!host_gives_iouring()) {
+        SKIP("io_uring: the entry that asks for the backlog refused", "the kernel, or a filter, gives no ring here");
+        return;
+    }
+    for (s = 0; s < sizeof sizes / sizeof sizes[0]; ++s)
+        for (a = 0; a < sizeof answers / sizeof answers[0]; ++a) {
+            int const        n = sizes[s];
+            struct ev_loop  *l;
+            ev_io           *ws;
+            int             *fds, i, made = 0;
+            ev_timer         t;
+            struct timespec  c0, c1;
+            ev_tstamp        began;
+            double           cpu = -1.;
+            unsigned         back = 0;
+            snprintf(name, sizeof name, "io_uring: %d ready descriptors whose handlers stop their watchers, the entry that asks for the backlog %s", n, answers[a].name);
+            if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (rlim_t) (2 * n + 64) > rl.rlim_cur) {
+                SKIP(name, "not enough descriptors");
+                continue;
+            }
+            ++*expected;
+            l   = lf_loop(EVBACKEND_IOURING);
+            ws  = (ev_io *) calloc((size_t) n, sizeof *ws);
+            fds = (int *) calloc((size_t) (2 * n), sizeof *fds);
+            for (i = 0; l && ws && fds && i < n && pipe(fds + 2 * i) == 0 && write(fds[2 * i + 1], "x", 1) == 1; ++i) {
+                ev_io_init(&ws[i], gb_cb, fds[2 * i], EV_READ);
+                ev_io_start(l, &ws[i]);
+                ++made;
+            }
+            gb_told = 0;
+            if (made == n) {
+                if (answers[a].error)
+                    lf_set(LF_GETEVENTS, answers[a].error, 0, 0);
+                ev_now_update(l);
+                ev_timer_init(&t, rq_tick_cb, 1., 0.); ev_timer_start(l, &t);
+                rq_ticks = 0;
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+                for (began = ev_time(); gb_told < n && !rq_ticks && ev_time() - began < 3.;)
+                    ev_run(l, EVRUN_ONCE);
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+                cpu  = (double) (c1.tv_sec - c0.tv_sec) + (double) (c1.tv_nsec - c0.tv_nsec) * 1e-9;
+                back = ev_backend(l);
+                ev_timer_stop(l, &t);
+            }
+            printf("        %d descriptors, the entry %s: %d told, backend %u, %.4f s of processor time, refused %d time(s), %d error(s)\n",
+                   n, answers[a].name, gb_told, back, cpu, answers[a].error ? lf_given[LF_GETEVENTS] : 0, rq_syserrs);
+            OK(made == n && gb_told == n && cpu >= 0. && cpu < 0.05 && rq_syserrs == 0
+                   && back == (answers[a].error ? (unsigned) EVBACKEND_EPOLL : (unsigned) EVBACKEND_IOURING)
+                   && (answers[a].error ? lf_given[LF_GETEVENTS] >= 1 : 1),
+               name);
+            for (i = 0; i < made; ++i) {
+                ev_io_stop(l, &ws[i]);
+                close(fds[2 * i]);
+                close(fds[2 * i + 1]);
+            }
+            lf_end(l);
+            free(ws);
+            free(fds);
+        }
+}
+
 /* The groups whose loops are made with ev_loop_new(EVFLAG_AUTO) -- io_uring loops under LIBEV_FLAGS=128 --: the
    environment's probe, the timerfd's two groups and inotify's, run on a thread of their own (on_own_thread). */
 static void auto_loop_groups(void *p) {
@@ -3106,6 +3187,7 @@ int main(void) {
     on_own_thread(spinning_loop_group, &expected, "a spinning io_uring loop and the work that waits on it");
     on_own_thread(refused_submission_group, &expected, "io_uring submissions refused while completions that overflowed wait");
     on_own_thread(late_refusal_group, &expected, "calls refused once the loop is up");
+    on_own_thread(getevents_refused_group, &expected, "io_uring's entry for the backlog refused");
 
     {
         unsigned count = 9;
@@ -3349,9 +3431,9 @@ int main(void) {
        spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty-one), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 92 on a host
-       with them all (88 in the build for size, whose linux aio calls pass through ev.c's asm block), 73 without linux
-       aio, 83 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 101 on a host
+       with them all (97 in the build for size, whose linux aio calls pass through ev.c's asm block), 82 without linux
+       aio, 92 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
        needs them), one fewer of each in a build without ev_embed. A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks

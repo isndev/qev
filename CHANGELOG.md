@@ -137,6 +137,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
   nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
 
+- **io_uring: the entry that asks the kernel for its backlog reads its answer (qb Huly QB-1284).** More completions
+  at once than the queue holds are kept by the kernel until the loop enters it for them (`IORING_ENTER_GETEVENTS`).
+  That entry's answer was not read. Refused by a filter that tells this form of `io_uring_enter` apart, with handlers
+  that stop their watchers -- nothing is submitted again that would meet a refusal --, the backlog stayed in the
+  kernel, the ring stayed readable, and the blocking pass went round until its deadline: 128 descriptors told for good
+  and a processor burnt, second after second; v5.2.0 lost the same watchers. The refusal is noted there as at any
+  other entry, the pass ends, and the loop goes on as an epoll loop, every descriptor still watched armed again and
+  told. An errno the call does have is handled as before; `EINTR` is asked again at once. The answer is read on the
+  overflow path alone. Cases: `test-linux-internals`, 129, 300 and 1000 ready descriptors whose handlers stop their
+  watchers, the entry refused `EPERM` and `ENOSYS`: all told, the processor time of the second under 50 ms; let
+  through, the loop stays an io_uring loop.
+
 - **A forked loop whose child cannot make its realtime timerfd again ends its run (qb Huly QB-1284).** With
   `QB_EV_USE_TIMERFD`, `ev_loop_fork` makes the timerfd again in the child and feeds its watcher. A child that could not
   make or arm it -- `timerfd_create` or `timerfd_settime` refused, or no descriptor left (`EMFILE`) -- had the fed

@@ -31,7 +31,11 @@
  * beside it, in the ring or in the same wait, and a set whose watcher was left pending into the pass end the pass at
  * once. A watcher started on epoll while the wait runs is
  * added by the next pass's reify. ev.c's raw syscall
- * wrappers are called through the kernel with four and six arguments (Huly QB-1283).
+ * wrappers are called through the kernel with four and six arguments (Huly QB-1283). And three calls a loop asks once
+ * before it counts on them are renamed to wrappers that refuse on demand (Huly QB-1284): epoll_pwait2 refused at the
+ * loop's question leaves the loop on epoll_wait whatever the errno, and failing later, once it worked, is an error
+ * still; the realtime timerfd whose arming is refused is no timerfd; a ring whose kernel does not keep what
+ * overflows its completion queue is no backend.
  *
  * Registered by CMake only on Linux with <sys/timerfd.h>.
  */
@@ -98,6 +102,81 @@ qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int tim
     return n;
 }
 #define epoll_wait qev_test_epoll_wait
+/* and three calls a loop asks once before it counts on them, each refused on demand (Huly QB-1284).
+   epoll_pwait2: the loop's question is its one call with a timespec of zero -- a wait of nothing goes through
+   epoll_wait --, refused with pw_ask_errno; a wait is any other call, refused once with pw_wait_errno. */
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
+#if EV_USE_EPOLL_PWAIT2
+static int pw_ask_errno, pw_wait_errno, pw_asked, pw_waits;
+static int
+qev_test_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const struct timespec *ts, const sigset_t *mask) {
+    if (ts && !ts->tv_sec && !ts->tv_nsec) {
+        ++pw_asked;
+        if (pw_ask_errno) {
+            errno = pw_ask_errno;
+            return -1;
+        }
+    } else {
+        ++pw_waits;
+        if (pw_wait_errno) {
+            errno         = pw_wait_errno;
+            pw_wait_errno = 0;
+            return -1;
+        }
+    }
+    return epoll_pwait2(epfd, events, maxevents, ts, mask);
+}
+#define epoll_pwait2 qev_test_epoll_pwait2
+#endif
+/* the arming of the realtime timerfd (the one call with TFD_TIMER_CANCEL_ON_SET) answers tfs_errno; with ECANCELED the
+   timer is armed first, as the kernel arms it when the wall clock was set since the last arming */
+static int tfs_errno, tfs_arms;
+static int
+qev_test_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, struct itimerspec *old_value) {
+    if (flags & TFD_TIMER_CANCEL_ON_SET) {
+        ++tfs_arms;
+        if (tfs_errno) {
+            if (tfs_errno == ECANCELED)
+                (void) timerfd_settime(fd, flags, new_value, old_value);
+            errno = tfs_errno;
+            return -1;
+        }
+    }
+    return timerfd_settime(fd, flags, new_value, old_value);
+}
+#define timerfd_settime qev_test_timerfd_settime
+/* io_uring_setup's answer loses the feature bits of ur_lost_features, as an older kernel gives it: the sixth word of
+   struct io_uring_params. Every syscall() of ev.c passes here; all but that one are the kernel's, untouched. */
+static unsigned ur_lost_features;
+/* and linux aio's question as it comes up -- io_getevents for nothing -- answers EINTR that many times first, as the
+   kernel answers it when a signal is pending and it has no event to give (where ev.c makes the call through here: not
+   through its own asm block) */
+static int aio_asked_interrupted;
+static long
+qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
+    long r;
+#ifdef SYS_io_getevents
+    if (nr == SYS_io_getevents && b == 0 && c == 0 && aio_asked_interrupted > 0) {
+        --aio_asked_interrupted;
+        errno = EINTR;
+        return -1;
+    }
+#endif
+    r = syscall(nr, a, b, c, d, e, f);
+#ifdef SYS_io_uring_setup
+    if (nr == SYS_io_uring_setup && r >= 0 && ur_lost_features) {
+        /* through a volatile: a copy of this function the compiler makes for another call's constant second argument
+           does not read that constant as an address */
+        unsigned *volatile params = (unsigned *) b;
+        params[5] &= ~ur_lost_features;
+    }
+#endif
+    return r;
+}
+#define QEV_TEST_SYSCALL7(nr, a, b, c, d, e, f, ...) \
+    qev_test_syscall((long) (nr), (long) (a), (long) (b), (long) (c), (long) (d), (long) (e), (long) (f))
+#define syscall(...) QEV_TEST_SYSCALL7(__VA_ARGS__, 0, 0, 0, 0, 0, 0, 0)
 #include "../ev.c"
 /* the size profile must compile the asm block wherever ev.c would (its own condition): a build that did not would run
    every check through libc's syscall() and witness nothing of it */
@@ -1590,6 +1669,220 @@ static int restart_after_kill(int still_refused, double *took) {
     return 1;
 }
 
+/* ---- a call the loop asks once before it counts on it (Huly QB-1284) ----
+   A loop asks the kernel for epoll_pwait2 once, as it comes up, and took every answer but ENOSYS for "the call is
+   there": a seccomp filter older than the call answers EPERM, or the errno it was written with, the loop believed it
+   had the call, and its first blocking wait failed -- which ends the process. The call serves only if it WORKED at
+   that question; refused, whatever the errno, the loop waits through epoll_wait in whole milliseconds. A call that
+   worked there and fails at a wait is the error it was. The same rule for the realtime timerfd, which a loop counted
+   on from timerfd_create on, its arming never read -- refused, the loop slept MAX_BLOCKTIME2 with nothing to wake it
+   when the wall clock is set --, and for io_uring's ring, taken for a backend without asking whether the kernel keeps
+   what overflows its completion queue (IORING_FEAT_NODROP: without it such a completion is dropped, and its watcher
+   never told again). test-loops refuses the calls themselves, with a seccomp filter. */
+static int         rq_ticks, rq_syserrs;
+static const char *rq_syserr_last;
+static void        rq_tick_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; ++rq_ticks; }
+static void        rq_syserr_cb(const char *msg) EV_NOEXCEPT { ++rq_syserrs; rq_syserr_last = msg; }
+/* blocking passes over a 20 ms timer, ten at most: whether it fired */
+static int rq_timer_fires(struct ev_loop *l) {
+    ev_timer t;
+    int      i;
+    rq_ticks = 0;
+    ev_timer_init(&t, rq_tick_cb, 0.02, 0.); ev_timer_start(l, &t);
+    for (i = 0; i < 10 && !rq_ticks; ++i)
+        ev_run(l, EVRUN_ONCE);
+    ev_timer_stop(l, &t);
+    return rq_ticks == 1;
+}
+/* the timeout a blocking pass over a periodic an hour away hands its backend: the poll is not made */
+static ev_tstamp rq_waittime;
+static void      rq_record_poll(struct ev_loop *l, ev_tstamp t) { (void) l; rq_waittime = t; }
+/* What the kernel says when asked without a loop: epoll_pwait2 on a set of its own (through the wrapper, which hands
+   the kernel a call nobody asked it to refuse); a ring that keeps what overflows its completion queue, an
+   io_uring_enter of nothing, a monotonic timerfd and a timerfd_settime that disarms it. */
+static int host_gives_epoll_pwait2(void) {
+#if EV_USE_EPOLL_PWAIT2
+    struct timespec    zero = {0, 0};
+    struct epoll_event e[1];
+    int const          fd = epoll_create1(0), r = fd >= 0 ? epoll_pwait2(fd, e, 1, &zero, 0) : -1;
+    if (fd >= 0)
+        close(fd);
+    return r >= 0;
+#else
+    return 0;
+#endif
+}
+static int host_gives_iouring(void) {
+#if EV_USE_IOURING && defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter)
+    unsigned          params[30]; /* struct io_uring_params: 120 octets; features is its sixth word */
+    struct itimerspec its;
+    int               ring, tfd, ok;
+    memset(params, 0, sizeof params);
+    memset(&its, 0, sizeof its);
+    ring = (int) syscall(SYS_io_uring_setup, 64, params);
+    if (ring < 0)
+        return 0;
+    tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ok  = (params[5] & 2u /* IORING_FEAT_NODROP */) && syscall(SYS_io_uring_enter, ring, 0, 0, 0, 0, 0) == 0 && tfd >= 0
+          && timerfd_settime(tfd, 0, &its, 0) == 0;
+    if (tfd >= 0)
+        close(tfd);
+    close(ring);
+    return ok;
+#else
+    return 0;
+#endif
+}
+static void refused_calls_group(void *p) {
+    int *const      expected = (int *) p;
+    struct ev_loop *l;
+    char            name[400];
+
+#if EV_USE_EPOLL_PWAIT2
+    l = host_gives_epoll_pwait2() ? loop_on(EVBACKEND_EPOLL) : 0;
+    if (!host_gives_epoll_pwait2())
+        SKIP("epoll_pwait2 refused at the loop's question", "the kernel has no epoll_pwait2 (Linux < 5.11), or a filter refuses it here");
+    else if (!l) {
+        *expected += 1;
+        OK(0, "epoll_pwait2 refused at the loop's question: no epoll loop comes up, where the kernel gives epoll and the call");
+    } else {
+        static const struct { int error; const char *name; } errors[] = {{EPERM, "EPERM"}, {ENOSYS, "ENOSYS"}, {EACCES, "EACCES"}, {EINVAL, "EINVAL"}};
+        size_t e;
+        int    waits, fired;
+        *expected += 3 + (int) (sizeof errors / sizeof errors[0]);
+        pw_waits = 0;
+        fired    = rq_timer_fires(l);
+        OK(l->epoll_have_pwait2 == 1 && l->backend_mintime == 1e-6 && fired && pw_waits >= 1,
+           "control: where the kernel gives epoll_pwait2 the loop has it, its minimum wait is a microsecond, and a blocking pass over a 20 ms timer waits through it");
+        /* once it worked, a wait through it that fails is an error: said, the call kept, the next wait through it */
+        ev_set_syserr_cb(rq_syserr_cb);
+        rq_syserrs = 0; rq_syserr_last = "";
+        pw_wait_errno = EBADF;
+        waits         = pw_waits;
+        fired         = rq_timer_fires(l);
+        ev_set_syserr_cb(0);
+        snprintf(name, sizeof name, "epoll_pwait2 worked at the loop's question and one later wait through it fails EBADF: an error as it was (ev_syserr %d time(s), \"%s\"), the loop keeps the call (%d) and waits through it again (%d more calls)",
+                 rq_syserrs, rq_syserr_last, l->epoll_have_pwait2, pw_waits - waits);
+        OK(rq_syserrs == 1 && !strcmp(rq_syserr_last, "(libev) epoll_wait") && l->epoll_have_pwait2 == 1 && pw_waits - waits >= 2 && fired, name);
+        ev_loop_destroy(l);
+        for (e = 0; e < sizeof errors / sizeof errors[0]; ++e) {
+            int asked, have = -1, ok = 0;
+            ev_tstamp mintime = 0.;
+            ev_set_syserr_cb(rq_syserr_cb);
+            rq_syserrs   = 0;
+            pw_ask_errno = errors[e].error;
+            pw_asked = pw_waits = 0;
+            l            = loop_on(EVBACKEND_EPOLL);
+            pw_ask_errno = 0;
+            asked        = pw_asked;
+            if (l) {
+                have    = l->epoll_have_pwait2;
+                mintime = l->backend_mintime;
+                ok      = rq_timer_fires(l);
+                ev_loop_destroy(l);
+            }
+            ev_set_syserr_cb(0);
+            snprintf(name, sizeof name, "epoll_pwait2 refused %s at the loop's question (asked %d time(s)): the loop does not have it (%d), keeps the millisecond for its minimum wait (%g s), and a blocking pass over a 20 ms timer waits through epoll_wait (%d call(s) of epoll_pwait2, %d error(s)) and fires it (QB-1284)",
+                     errors[e].name, asked, have, mintime, pw_waits, rq_syserrs);
+            OK(asked == 1 && have == 0 && mintime == 1e-3 && ok && pw_waits == 0 && rq_syserrs == 0, name);
+        }
+        /* the loop made next is asked again, and has it */
+        l = loop_on(EVBACKEND_EPOLL);
+        OK(l && l->epoll_have_pwait2 == 1, "the question is each loop's own: the next loop, not refused, has epoll_pwait2");
+        if (l)
+            ev_loop_destroy(l);
+    }
+#else
+    SKIP("epoll_pwait2 refused at the loop's question", "epoll_pwait2 is not compiled in: this libc does not declare it (glibc < 2.35)");
+#endif
+
+    /* the realtime timerfd: a far periodic creates it; the wait a blocking pass then asks of its backend says whether
+       the loop counts on it (an hour, the periodic's) or not (MAX_BLOCKTIME) */
+    if ((env_flags() & EVFLAG_NOTIMERFD) || !host_makes_timerfd())
+        SKIP("the realtime timerfd refused its arming", "LIBEV_FLAGS declines the timerfd, or the host makes none");
+    else {
+        static const struct { int error; const char *name; int kept; } answers[] = {
+            {0, "is armed", 1}, {EPERM, "is refused its arming EPERM", 0}, {EINVAL, "is refused its arming EINVAL", 0},
+            {ENOSYS, "is refused its arming ENOSYS", 0}, {ECANCELED, "is armed and told ECANCELED, the wall clock set since", 1}};
+        size_t a;
+        *expected += (int) (sizeof answers / sizeof answers[0]);
+        for (a = 0; a < sizeof answers / sizeof answers[0]; ++a) {
+            ev_periodic per;
+            int         fd = -3, active = -1, arms = -1;
+            rq_waittime = -1.;
+            l           = ev_loop_new(EVBACKEND_EPOLL | EVFLAG_NOENV);
+            if (l) {
+                tfs_errno = answers[a].error;
+                tfs_arms  = 0;
+                ev_periodic_init(&per, per_cb, ev_now(l) + 3600., 0., 0);
+                ev_periodic_start(l, &per);
+                arms            = tfs_arms;
+                tfs_errno       = 0;
+                fd              = l->timerfd;
+                active          = ev_is_active(&l->timerfd_w);
+                l->backend_poll = rq_record_poll;
+                ev_run(l, EVRUN_ONCE);
+                ev_periodic_stop(l, &per);
+                ev_loop_destroy(l);
+            }
+            snprintf(name, sizeof name, "the realtime timerfd %s: the loop %s (its descriptor %d, its watcher active %d, armed %d time(s)), and a blocking pass over a periodic an hour away asks its backend for %.3f s (QB-1284)",
+                     answers[a].name, answers[a].kept ? "counts on it" : "has none", fd, active, arms, rq_waittime);
+            if (answers[a].kept)
+                OK(fd >= 0 && active == 1 && rq_waittime > 3000., name);
+            else
+                OK(fd == -1 && active == 0 && arms == 1 && rq_waittime > 0. && rq_waittime <= MAX_BLOCKTIME, name);
+        }
+    }
+
+#if EV_USE_IOURING
+    if (!host_gives_iouring())
+        SKIP("a ring whose kernel does not keep what overflows its completion queue", "the kernel, or a filter, gives no such ring here, or refuses its io_uring_enter or its timerfd");
+    else {
+        struct ev_loop *alone, *either;
+        unsigned        got;
+        *expected += 2;
+        l = loop_on(EVBACKEND_IOURING);
+        OK(l != 0, "where the kernel gives a ring that keeps its overflow, takes an io_uring_enter of nothing and a timerfd_settime, a loop asked for io_uring gets it");
+        if (l)
+            ev_loop_destroy(l);
+        ur_lost_features = 2u; /* IORING_FEAT_NODROP */
+        alone            = ev_loop_new(EVBACKEND_IOURING | EVFLAG_NOENV);
+        either           = ev_loop_new(EVBACKEND_IOURING | EVBACKEND_EPOLL | EVFLAG_NOENV);
+        ur_lost_features = 0;
+        got              = either ? ev_backend(either) : 0;
+        snprintf(name, sizeof name, "a ring given without IORING_FEAT_NODROP (a kernel older than 5.5) is no backend: a loop asked for io_uring alone gets none (%s), one asked for io_uring or epoll gets epoll (backend %u), where the same request with the feature gets io_uring (QB-1284)",
+                 alone ? "a loop" : "none", got);
+        OK(!alone && got == EVBACKEND_EPOLL, name);
+        if (alone)
+            ev_loop_destroy(alone);
+        if (either)
+            ev_loop_destroy(either);
+    }
+#else
+    SKIP("a ring whose kernel does not keep what overflows its completion queue", "io_uring is not compiled in");
+#endif
+
+#if EV_USE_LINUXAIO && !defined(ev_syscall)
+    if (!aio_offered())
+        SKIP("linux aio's question interrupted by a signal", "the kernel is older than 4.19, or refuses io_setup a loop's fifteen events");
+    else {
+        int left;
+        *expected += 1;
+        aio_asked_interrupted = 2;
+        l                     = loop_on(EVBACKEND_LINUXAIO);
+        left                  = aio_asked_interrupted;
+        aio_asked_interrupted = 0;
+        snprintf(name, sizeof name, "linux aio's io_getevents for nothing answers EINTR twice as the backend comes up, a signal pending: no refusal, it is asked again and the loop is linux aio's (%s, %d of the two answers left; QB-1284)",
+                 l ? "it is" : "no loop", left);
+        OK(l != 0 && left == 0, name);
+        if (l)
+            ev_loop_destroy(l);
+    }
+#else
+    SKIP("linux aio's question interrupted by a signal", EV_USE_LINUXAIO ? "ev.c makes linux aio's calls through its own asm block in this build: the wrapper does not see them" : "linux aio is not compiled in");
+#endif
+}
+
 /* The groups whose loops are made with ev_loop_new(EVFLAG_AUTO) -- io_uring loops under LIBEV_FLAGS=128 --: the
    environment's probe, the timerfd's two groups and inotify's, run on a thread of their own (on_own_thread). */
 static void auto_loop_groups(void *p) {
@@ -1713,6 +2006,7 @@ int main(void) {
     }
 
     on_own_thread(auto_loop_groups, &expected, "the timerfd and inotify groups");
+    on_own_thread(refused_calls_group, &expected, "the calls a loop asks once before it counts on them");
 
     {
         unsigned count = 9;
@@ -1950,16 +2244,21 @@ int main(void) {
     }
 
     printf("\n== linux-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
-    /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, three linux aio checks, one epoll
+    /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, the calls a loop asks once
+       (fifteen: epoll_pwait2's question seven, the realtime timerfd's arming five, the ring and the ring without its
+       overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), three
+       linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 42 on a host
-       with them all, 27 without linux aio, 33 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 57 on a host
+       with them all (56 in the build for size, whose linux aio calls pass through ev.c's asm block), 41 without linux
+       aio, 48 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
        io_uring or the clock syscall needs
        them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks
-       that the host can give, inotify's files under /tmp, epoll compiled in, linux aio (compiled in, 4.19 or later,
+       that the host can give, inotify's files under /tmp, epoll compiled in, epoll_pwait2 and a ring that keeps its
+       overflow (each asked of the kernel through calls of the test's own), linux aio (compiled in, 4.19 or later,
        io_setup granted a loop's fifteen events), /proc/self for order B, a pseudo-terminal for the fallback. Where what
        a check needs is there, a witness not made fails, and so does a loop that runs without the timerfd, the inotify
        fd or the linux aio context the host grants; a loop refused once is asked again, said by a NOTE line. A run below

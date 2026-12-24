@@ -129,7 +129,9 @@ Selection always prefers the most scalable mechanism available and reaches `sele
 only when nothing else can be created. `io_uring` is compiled when the kernel headers are
 present and `linuxaio` only on request (`QB_EV_USE_LINUXAIO`, as libev keeps it off); neither
 is auto-selected — see the FAQ. On Linux 5.11 or newer with glibc 2.35 the epoll backend
-blocks through `epoll_pwait2`, so a wait is honoured in nanoseconds, not whole milliseconds.
+blocks through `epoll_pwait2`, so a wait is honoured in nanoseconds, not whole milliseconds;
+where the call does not work — an older kernel, a seccomp filter that refuses it — the loop
+keeps `epoll_wait`.
 
 ## Using it
 

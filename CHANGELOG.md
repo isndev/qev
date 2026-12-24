@@ -85,6 +85,34 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Fixed
 
+- **Under a seccomp filter that refuses `epoll_pwait2`, the loop waits through `epoll_wait` (qb Huly QB-1284).** The
+  epoll backend asks the kernel for `epoll_pwait2` once, as a loop comes up, and took every answer but `ENOSYS` for
+  "the call is there". A seccomp filter written before the call existed (Linux 5.11) -- a container runtime's default
+  profile, a service's `SystemCallFilter=` -- answers it with the errno the filter was written with, `EPERM` in most:
+  the loop believed it had the call, its first blocking wait failed, and a wait that fails ends the process
+  (`(libev) epoll_wait: Operation not permitted`, then `abort()`) -- any program that waits, since v5.1.0. The call now
+  serves only if it WORKED when the loop asked; refused, whatever the errno, the loop keeps `epoll_wait` and whole
+  milliseconds, as on a kernel without the call. A call that worked there and fails at a later wait is the error it
+  was: a filter put on a process after its loop came up is not covered.
+  The same rule now holds wherever a loop counted on a call it had not seen work. The io_uring backend makes one
+  `io_uring_enter` of nothing and disarms its timerfd once as it comes up, and the linux aio backend makes one
+  `io_submit` and one `io_getevents` of nothing (asked again when a pending signal interrupts it): under a filter that
+  lets the backend's setup through and refuses one of these, the loop gets the next backend it was asked for (`NULL`
+  when it was asked for that one alone), where the first pass that met the refusal ended the process. A
+  ring whose kernel does not keep what overflows its completion queue (`IORING_FEAT_NODROP`, Linux 5.5) is no backend:
+  `ev_supported_backends ()` left io_uring out there by the kernel's version, but a loop asked for it by name got a
+  ring that drops such a completion, and a watcher never told again. And with `QB_EV_USE_TIMERFD=ON` the realtime
+  timerfd serves only if its arming worked (`ECANCELED` is no refusal: the wall clock was set, and the timer is
+  armed): a loop whose `timerfd_settime` was refused counted on it all the same and slept for as long as its timers
+  allowed, with nothing to wake it when the wall clock is set; it now keeps the 0.743 s wait that sees the jump.
+  Cases: `test-loops` puts a seccomp filter on a process of its own per case -- `epoll_pwait2`, `io_uring_enter`,
+  io_uring's `timerfd_settime`, `io_submit` and `io_getevents`, each refused `EPERM`, `ENOSYS` and `EACCES`, each
+  beside a control without the filter -- and holds that a loop asked for io_uring gets it wherever the kernel's own
+  calls work; `test-linux-internals` reads the loop's state with each call renamed to a wrapper (`epoll_pwait2` refused
+  at the loop's question with four errnos, and failing once at a later wait; the timerfd's arming refused, and answered
+  `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
+  nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
+
 - **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
   stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
   that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no

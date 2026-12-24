@@ -48,6 +48,18 @@ static void msleep(int ms) { Sleep((DWORD) ms); }
 # include <sys/resource.h>
 # include <sys/syscall.h>
 #endif
+/* the refused-call cases put a seccomp filter on a process of their own: where the kernel's headers describe one */
+#if defined(__linux__) && defined(__has_include)
+# if __has_include(<linux/seccomp.h>) && __has_include(<linux/filter.h>)
+#  include <linux/filter.h>
+#  include <linux/seccomp.h>
+#  include <stddef.h>
+#  include <sys/prctl.h>
+#  include <sys/syscall.h>
+#  include <sys/timerfd.h>
+#  define QEV_TEST_SECCOMP 1
+# endif
+#endif
 
 static int g_fail = 0, g_run = 0, g_skip = 0;
 #define OK(cond, name)   do { ++g_run; if (cond) printf("  PASS  %s\n", (name)); else { printf("  FAIL  %s\n", (name)); ++g_fail; } } while (0)
@@ -2095,7 +2107,8 @@ static void test_iouring_blocking_timer(void) {
  * timer slack (50 us by default). Twenty rounds and the MINIMUM kept: the millisecond path cannot
  * return before 1 ms, so one round under 800 us is the nanosecond path and nothing else, and a
  * loaded host only ever moves a round upward. The kernel is asked first, the same question the
- * loop asks at init: one without epoll_pwait2 (< 5.11) makes the case a SKIP, never a FAIL. */
+ * loop asks at init: where the call does not work -- a kernel without it (< 5.11), a filter that
+ * refuses it -- the loop waits through epoll_wait and the case is a SKIP, never a FAIL. */
 static void test_epoll_ns_wait(void) {
     const char *name = "epoll: a blocking run over a 200 us timer returns under 800 us at least once in 20 (epoll_pwait2 -- QB-196)";
 #if EV_USE_EPOLL_PWAIT2
@@ -2103,10 +2116,9 @@ static void test_epoll_ns_wait(void) {
     if (!(ev_supported_backends() & EVBACKEND_EPOLL)) { SKIP(name, "epoll not compiled in"); return; }
     {
         struct timespec zero = {0, 0}; struct epoll_event e[1];
-        int fd = epoll_create1(0), r = fd >= 0 ? epoll_pwait2(fd, e, 1, &zero, 0) : -1;
-        int enosys = r < 0 && errno == ENOSYS;
+        int fd = epoll_create1(0), r = fd >= 0 ? epoll_pwait2(fd, e, 1, &zero, 0) : 0;
         if (fd >= 0) close(fd);
-        if (enosys) { SKIP(name, "the kernel has no epoll_pwait2 (Linux < 5.11)"); return; }
+        if (r < 0) { SKIP(name, "epoll_pwait2 does not work here: a kernel without it (Linux < 5.11), or a filter that refuses it"); return; }
     }
     l = ev_loop_new(EVBACKEND_EPOLL | EVFLAG_NOENV);
     if (!l || ev_backend(l) != EVBACKEND_EPOLL) { SKIP(name, "epoll unavailable at runtime"); if (l) ev_loop_destroy(l); return; }
@@ -2523,6 +2535,145 @@ static void test_clock_source(void) {
     ev_loop_destroy(l);
 }
 
+#ifdef QEV_TEST_SECCOMP
+/* ---- a system call the loop can do without, refused by a seccomp filter (QB-1284) ----
+ * A filter written before a call existed answers it with the errno the filter was written with -- EPERM in most: a
+ * container runtime's default profile, a service's SystemCallFilter= --, where a kernel older than the call answers
+ * ENOSYS. A loop that takes every answer but ENOSYS for "the call is there" believes it has epoll_pwait2 under such a
+ * filter: its first blocking wait fails, and a wait that fails ends the process ("(libev) epoll_wait: Operation not
+ * permitted", SIGABRT). The rule each such question of the loop follows: a call serves only if it WORKED when the loop
+ * asked; refused, whatever the errno, the loop takes the path it has for a kernel without the call -- epoll_wait for
+ * epoll_pwait2, the next backend asked for where one of io_uring's or linux aio's own calls is refused (io_uring_enter,
+ * the timerfd_settime of io_uring's timerfd, io_submit, io_getevents: each asked once as the backend comes up, where
+ * the first pass that met the refusal ended the process).
+ * Each case is a process of its own, since a filter is never taken off: the filter, a loop, a readable pipe and a
+ * 20 ms timer, blocking passes. Its control is the same process without the filter, and must get the backend the case
+ * refuses a call of: where it does not, the case would pass by having refused nothing, and is a SKIP. */
+static int rc_timer, rc_io;
+static void rc_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; rc_timer = 1; ev_break(l, EVBREAK_ALL); }
+static void rc_io_cb(struct ev_loop *l, ev_io *w, int r) { char c; (void)l; (void)r; if (read(w->fd, &c, 1) == 1) rc_io = 1; }
+/* nr answers error from here on; so does nr2 when it is not 0 -- the number the C library makes the same call by where
+   time_t is 64 bits on a 32-bit system */
+static int rc_filter(int nr, int nr2, int error) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned int) nr, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned int) (nr2 ? nr2 : nr), 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((unsigned int) error & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    struct sock_fprog p = { sizeof f / sizeof f[0], f };
+    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p) == 0;
+}
+/* The process of one case. Its exit code: 0 the backend expected came up (none, where none is expected), the pipe was
+   told and the timer fired; 10 no filter can be put on here; 11 no loop; 12 another backend; 13 the pipe or the timer
+   was not told within the watchdog's 2 s; 14 no pipe. */
+static void rc_child(int nr, int nr2, int error, unsigned ask, unsigned expect) {
+    struct ev_loop *l; ev_timer t, wd; ev_io io; int p[2];
+    if (error && !rc_filter(nr, nr2, error)) _exit(10);
+    l = ev_loop_new(ask | EVFLAG_NOENV);
+    if (!expect) _exit(l ? 12 : 0);
+    if (!l) _exit(11);
+    if (ev_backend(l) != expect) _exit(12);
+    if (pipe(p) != 0 || write(p[1], "x", 1) != 1) _exit(14);
+    ev_io_init(&io, rc_io_cb, p[0], EV_READ); ev_io_start(l, &io);
+    ev_timer_init(&t, rc_timer_cb, 0.02, 0.0); ev_timer_start(l, &t);
+    ev_timer_init(&wd, wd_cb, 2.0, 0.0); ev_timer_start(l, &wd);
+    ev_run(l, 0);
+    _exit(rc_timer && rc_io ? 0 : 13);
+}
+/* runs it: its exit code, minus the signal that ended it, or -1000 where no process could be made or read */
+static int rc_run(int nr, int nr2, int error, unsigned ask, unsigned expect) {
+    struct sigaction chld, old_chld;
+    int   status = 0;
+    pid_t pid, got;
+    memset(&chld, 0, sizeof chld);
+    chld.sa_handler = SIG_DFL; /* its status is read: see the fork case below */
+    sigemptyset(&chld.sa_mask);
+    sigaction(SIGCHLD, &chld, &old_chld);
+    pid = fork();
+    if (pid == 0) rc_child(nr, nr2, error, ask, expect);
+    if (pid < 0) { sigaction(SIGCHLD, &old_chld, NULL); return -1000; }
+    do got = waitpid(pid, &status, 0); while (got < 0 && errno == EINTR);
+    sigaction(SIGCHLD, &old_chld, NULL);
+    if (got != pid) return -1000;
+    return WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
+}
+/* What the kernel says of io_uring when asked without a loop: a ring that keeps what overflows its completion queue,
+   an io_uring_enter of nothing, a monotonic timerfd and a timerfd_settime that disarms it. A loop asked for io_uring
+   where all of that works must get it: a question of the loop's own that refused a working kernel would turn every io_uring case of this
+   suite into a skip. */
+static int rc_kernel_gives_iouring(void) {
+#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter) && EV_USE_IOURING
+    unsigned int      params[30]; /* struct io_uring_params: 120 octets; features is its sixth word */
+    struct itimerspec its;
+    int               ring, tfd, ok;
+    memset(params, 0, sizeof params);
+    memset(&its, 0, sizeof its);
+    ring = (int) syscall(SYS_io_uring_setup, 64, params);
+    if (ring < 0) return 0;
+    tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    ok  = (params[5] & 2u /* IORING_FEAT_NODROP */) && syscall(SYS_io_uring_enter, ring, 0, 0, 0, 0, 0) == 0
+          && tfd >= 0 && timerfd_settime(tfd, 0, &its, 0) == 0;
+    if (tfd >= 0) close(tfd);
+    close(ring);
+    return ok;
+#else
+    return 0;
+#endif
+}
+static void test_iouring_comes_up(void) {
+    const char *name = "io_uring: where the kernel gives a ring that keeps its overflow, takes an io_uring_enter of nothing and a timerfd_settime, a loop asked for io_uring gets it (QB-1284)";
+    struct ev_loop *l;
+    if (!rc_kernel_gives_iouring()) { SKIP(name, "io_uring is not compiled in, or the kernel or a filter refuses one of those calls here"); return; }
+    l = ev_loop_new(EVBACKEND_IOURING | EVFLAG_NOENV);
+    OK(l && ev_backend(l) == EVBACKEND_IOURING, name);
+    if (l) ev_loop_destroy(l);
+}
+static void test_refused_calls(void) {
+#ifdef SYS_timerfd_settime64
+# define RC_TIMERFD_SETTIME64 SYS_timerfd_settime64
+#else
+# define RC_TIMERFD_SETTIME64 0
+#endif
+    static const struct { const char *call; int nr, nr2; unsigned ask, of, expect; const char *then; } rows[] = {
+#if EV_USE_EPOLL_PWAIT2 && defined(SYS_epoll_pwait2)
+        {"epoll_pwait2", SYS_epoll_pwait2, 0, EVBACKEND_EPOLL, EVBACKEND_EPOLL, EVBACKEND_EPOLL, "epoll waits through epoll_wait"},
+#endif
+#if EV_USE_IOURING && defined(SYS_io_uring_enter)
+        {"io_uring_enter", SYS_io_uring_enter, 0, EVBACKEND_IOURING | EVBACKEND_EPOLL, EVBACKEND_IOURING, EVBACKEND_EPOLL, "a loop asked for io_uring or epoll gets epoll"},
+        {"io_uring_enter", SYS_io_uring_enter, 0, EVBACKEND_IOURING, EVBACKEND_IOURING, 0, "a loop asked for io_uring alone gets none"},
+        {"timerfd_settime", SYS_timerfd_settime, RC_TIMERFD_SETTIME64, EVBACKEND_IOURING | EVBACKEND_EPOLL, EVBACKEND_IOURING, EVBACKEND_EPOLL, "a loop asked for io_uring or epoll gets epoll"},
+#endif
+#if EV_USE_LINUXAIO
+        {"io_submit", SYS_io_submit, 0, EVBACKEND_LINUXAIO | EVBACKEND_EPOLL, EVBACKEND_LINUXAIO, EVBACKEND_EPOLL, "a loop asked for linux aio or epoll gets epoll"},
+        {"io_getevents", SYS_io_getevents, 0, EVBACKEND_LINUXAIO | EVBACKEND_EPOLL, EVBACKEND_LINUXAIO, EVBACKEND_EPOLL, "a loop asked for linux aio or epoll gets epoll"},
+#endif
+        {NULL, 0, 0, 0, 0, 0, NULL}};
+    static const struct { int error; const char *name; } errors[] = {{EPERM, "EPERM"}, {ENOSYS, "ENOSYS"}, {EACCES, "EACCES"}};
+    size_t i, e;
+    if (!rows[0].call) { SKIP("a call refused by a seccomp filter", "none of the calls is compiled in"); return; }
+    for (i = 0; rows[i].call; ++i) {
+        char name[320];
+        int  control = rc_run(0, 0, 0, rows[i].ask, rows[i].of);
+        for (e = 0; e < sizeof errors / sizeof errors[0]; ++e) {
+            int r;
+            snprintf(name, sizeof name, "%s refused %s by a seccomp filter: %s%s (QB-1284)", rows[i].call, errors[e].name, rows[i].then,
+                     rows[i].expect ? ", its pipe told and its 20 ms timer fired through blocking passes" : "");
+            if (control != 0) {
+                char why[160];
+                snprintf(why, sizeof why, "without a filter the same request does not get the backend that makes the call here (its process ended %d)", control);
+                SKIP(name, why);
+                continue;
+            }
+            r = rc_run(rows[i].nr, rows[i].nr2, errors[e].error, rows[i].ask, rows[i].expect);
+            if (r == 10) { SKIP(name, "no seccomp filter can be put on a process here"); continue; }
+            if (r != 0) printf("        its process ended %d (under 0: by that signal; 11 no loop, 12 another backend, 13 not told)\n", r);
+            OK(r == 0, name);
+        }
+    }
+}
+#endif
+
 #ifndef _WIN32
 /* ---- a real fork(): the child re-arms with ev_loop_fork and its loop works ---- */
 static int postfork_hit;
@@ -2629,6 +2780,12 @@ int main(void) {
     test_epoll_ns_wait();
     on_own_thread_case(test_iouring_fd_zero, "io_uring: descriptor 0");
     on_own_thread_case(test_iouring_thread_handoff, "io_uring: a loop handed between threads");
+# ifdef QEV_TEST_SECCOMP
+    on_own_thread_case(test_iouring_comes_up, "io_uring: a loop asked for it where the kernel gives it");
+    test_refused_calls();
+# else
+    SKIP("a call refused by a seccomp filter", "the kernel's headers describe no seccomp filter here");
+# endif
 # if EV_USE_LINUXAIO
     test_linuxaio_lifecycle();
     test_linuxaio_regrow();
@@ -2645,7 +2802,8 @@ int main(void) {
        cross-thread cases -- the concurrent loop creation and the async senders, which skip when
        a thread cannot be created --, the fork case, the signal half of the NOWAIT cases, the pipe
        halves of the io-count and NOPOLL cases, the wake-pending case of a profile without
-       async watchers, the nanosecond epoll wait on a libc or kernel without epoll_pwait2 and
+       async watchers, the nanosecond epoll wait on a libc or kernel without epoll_pwait2, the
+       refused-call cases where no filter can be put on a process, and
        the Linux backend cases where the build or the kernel lacks io_uring or aio
        can legitimately skip, and the backend probe skips only where every backend exists,
        which no platform has; of the destroyed-loop case, the five checks of its run on the default

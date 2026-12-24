@@ -85,14 +85,19 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 - **Embedded, the library links under its embedder's names; standalone, nothing changes (Huly QB-1139).**
   Built through `add_subdirectory` with `QB_EV_EMBED_INCLUDE_DIR` set -- the way qb builds it -- every function
   and variable the library exports links as `qb_` + its libev name (`qb_ev_run`), and wepoll's five functions
-  as `qb_ev_epoll_*` inside the library's own translation units on Windows. The generated `ev_config.h`, which
-  `ev.h` includes before it declares anything, carries one `#define` per name, so source keeps libev's
-  spelling. The list sits beside `QB_EV_EXPORTED_NAMES` in `CMakeLists.txt`: every name `ev.h` declares with
-  `EV_API_DECL` / `EV_API_DATA_DECL`, but `ev_rt_now` (exported only without `EV_MULTIPLICITY`, a loop member
-  under it). Before, qb's copy and any other libev in the same program shared every link name and the link
+  as `qb_ev_epoll_*`, with `SIGFPE_REQ`, a variable every libev defines there, inside the library's own
+  translation units on Windows. The generated `ev_config.h` says so with `QB_EV_EMBEDDED`, and `ev.h` declares
+  each name through `EV_DECLARE_`, which then gives it its link name as an asm label or, under cl, which has
+  none, makes it an inline C++ function that calls the linked one: source keeps libev's spelling, and no name is
+  a macro in a C++ unit (a C unit cl compiles reads one `#define` per name, which `CMakeLists.txt` writes from
+  `ev.h`'s own lines). `ev_rt_now` keeps its name: it is exported only without `EV_MULTIPLICITY`, and a loop
+  member under it. With cl, a second `extern "C"` declaration of a function of the embedded copy, or a second
+  one of `ev_default_loop_ptr`, no longer compiles in a C++ unit that includes `ev.h`. Before, qb's copy and any
+  other libev in the same program shared every link name and the link
   line chose between them -- measured on ld64, a foreign libev first on the line made qb's loop call the
-  foreign `ev_loop_new`. A standalone build's `ev_config.h` says it keeps libev's own names, and its archive
-  exports exactly what it did.
+  foreign `ev_loop_new`. A standalone build keeps libev's own names: `ev.h` reads as it did
+  after the preprocessor, and the archive exports exactly what it did. The new `link-names` test links such a copy
+  and this library into one program, with a C++ unit and a C unit on the one and a C++ unit on the other.
 
 - **`ev_clock_now()` reads `CLOCK_MONOTONIC_RAW` on Apple, and `EV_MONOTONIC_CLOCK` names the clock (Huly QB-1181).**
   The loop's monotonic clock on Apple is the one `std::chrono::steady_clock` reads with libc++ (see Fixed). An embedder

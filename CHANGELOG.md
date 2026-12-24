@@ -116,9 +116,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   profile, a service's `SystemCallFilter=` -- answers it with the errno the filter was written with, `EPERM` in most:
   the loop believed it had the call, its first blocking wait failed, and a wait that fails ends the process
   (`(libev) epoll_wait: Operation not permitted`, then `abort()`) -- any program that waits, since v5.1.0. The call now
-  serves only if it WORKED when the loop asked; refused, whatever the errno, the loop keeps `epoll_wait` and whole
-  milliseconds, as on a kernel without the call. A filter put on a process after its loop came up is the next
-  entry's.
+  serves only if it WORKED when the loop asked (asked again when a pending signal interrupts it); refused, whatever the
+  errno, the loop keeps `epoll_wait` and whole milliseconds, as on a kernel without the call. A filter put on a process
+  after its loop came up is the next entry's.
   The same rule now holds wherever a loop counted on a call it had not seen work. The io_uring backend makes one
   `io_uring_enter` of nothing and disarms its timerfd once as it comes up, and the linux aio backend makes one
   `io_submit` and one `io_getevents` of nothing (asked again when a pending signal interrupts it): under a filter that
@@ -134,9 +134,10 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   io_uring's `timerfd_settime`, `io_submit` and `io_getevents`, each refused `EPERM`, `ENOSYS` and `EACCES`, each
   beside a control without the filter -- and holds that a loop asked for io_uring gets it wherever the kernel's own
   calls work; `test-linux-internals` reads the loop's state with each call renamed to a wrapper (`epoll_pwait2` refused
-  at the loop's question with four errnos, and failing once at a later wait; the timerfd's arming refused, and answered
-  `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
-  nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
+  at the loop's question with four errnos, interrupted there twice and at every call, and failing once at a later wait;
+  the timerfd's arming refused, and answered `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's
+  `io_getevents` interrupted twice). The nanosecond-wait case of `test-loops` skips wherever the call does not work, not
+  only on `ENOSYS`.
 
 - **io_uring: the entry that asks the kernel for its backlog reads its answer (qb Huly QB-1284).** More completions
   at once than the queue holds are kept by the kernel until the loop enters it for them (`IORING_ENTER_GETEVENTS`).

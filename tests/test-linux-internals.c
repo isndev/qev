@@ -155,16 +155,17 @@ qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int tim
 #define epoll_wait qev_test_epoll_wait
 /* and three calls a loop asks once before it counts on them, each refused on demand (Huly QB-1284).
    epoll_pwait2: the loop's question is its one call with a timespec of zero -- a wait of nothing goes through
-   epoll_wait --, refused with pw_ask_errno; a wait is any other call, refused once with pw_wait_errno. */
+   epoll_wait --, refused with pw_ask_errno, the first pw_ask_times times when that is set; a wait is any other call,
+   refused once with pw_wait_errno. */
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #if EV_USE_EPOLL_PWAIT2
-static int pw_ask_errno, pw_wait_errno, pw_asked, pw_waits;
+static int pw_ask_errno, pw_ask_times, pw_wait_errno, pw_asked, pw_waits;
 static int
 qev_test_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const struct timespec *ts, const sigset_t *mask) {
     if (ts && !ts->tv_sec && !ts->tv_nsec) {
         ++pw_asked;
-        if (pw_ask_errno) {
+        if (pw_ask_errno && (!pw_ask_times || pw_asked <= pw_ask_times)) {
             errno = pw_ask_errno;
             return -1;
         }
@@ -2219,7 +2220,8 @@ static int restart_after_kill(int still_refused, double *took) {
    A loop asks the kernel for epoll_pwait2 once, as it comes up, and took every answer but ENOSYS for "the call is
    there": a seccomp filter older than the call answers EPERM, or the errno it was written with, the loop believed it
    had the call, and its first blocking wait failed -- which ends the process. The call serves only if it WORKED at
-   that question; refused, whatever the errno, the loop waits through epoll_wait in whole milliseconds. A call that
+   that question; refused, whatever the errno, the loop waits through epoll_wait in whole milliseconds. Interrupted by
+   a signal, it is asked again, sixteen times at most. A call that
    worked there and fails at a wait with an errno of its own is the error it was; refused later, it is given up then
    (the group after this one). The same rule for the realtime timerfd, which a loop counted
    on from timerfd_create on, its arming never read -- refused, the loop slept MAX_BLOCKTIME2 with nothing to wake it
@@ -2301,7 +2303,7 @@ static void refused_calls_group(void *p) {
         struct waited control = {0, 0, 0}, w = {0, 0, 0};
         size_t        e;
         int           waits, fired;
-        *expected += 3 + (int) (sizeof errors / sizeof errors[0]);
+        *expected += 5 + (int) (sizeof errors / sizeof errors[0]);
         while (waited_again(&control)) {
             pw_waits = 0;
             fired    = rq_timer_fires(l, 1);
@@ -2342,6 +2344,27 @@ static void refused_calls_group(void *p) {
             snprintf(name, sizeof name, "epoll_pwait2 refused %s at the loop's question (asked %d time(s)): the loop does not have it (%d), keeps the millisecond for its minimum wait (%g s), and a blocking pass over a 20 ms timer waits through epoll_wait (%d call(s) of epoll_pwait2, %d error(s)) and fires it (QB-1284)",
                      errors[e].name, asked, have, mintime, pw_waits, rq_syserrs);
             OK(asked == 1 && have == 0 && mintime == 1e-3 && ok && pw_waits == 0 && rq_syserrs == 0, name);
+        }
+        /* a signal pending at the question does not cost the loop the call; one at every call, a filter's answer, ends it */
+        for (e = 0; e < 2; ++e) {
+            int asked, have = -1, ok = 0;
+            ev_tstamp mintime = 0.;
+            pw_ask_errno = EINTR;
+            pw_ask_times = e ? 1000 : 2; /* a loop that asks for ever is answered in the end: a red row, no hang */
+            pw_asked = pw_waits = 0;
+            l            = loop_on(EVBACKEND_EPOLL);
+            pw_ask_errno = pw_ask_times = 0;
+            asked        = pw_asked;
+            if (l) {
+                have    = l->epoll_have_pwait2;
+                mintime = l->backend_mintime;
+                ok      = rq_timer_fires(l, 0);
+                ev_loop_destroy(l);
+            }
+            snprintf(name, sizeof name, e ? "epoll_pwait2 interrupted at every call of the loop's question: asked sixteen times and no more (%d), the loop does not have it (%d), and its 20 ms timer fires through epoll_wait (minimum wait %g s)"
+                                          : "epoll_pwait2 interrupted twice by a signal at the loop's question: asked again (%d calls), the loop has it (%d), and its 20 ms timer fires (minimum wait %g s)",
+                     asked, have, mintime);
+            OK(e ? asked == 16 && have == 0 && mintime == 1e-3 && ok && pw_waits == 0 : asked == 3 && have == 1 && mintime == 1e-6 && ok, name);
         }
         /* the loop made next is asked again, and has it */
         l = loop_on(EVBACKEND_EPOLL);
@@ -4595,7 +4618,7 @@ int main(void) {
 
     printf("\n== linux-internals: %d run, %d failed, %d skipped ==\n", g_run, g_fail, g_skip);
     /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, the calls a loop asks once
-       (fifteen: epoll_pwait2's question seven, the realtime timerfd's arming five, the ring and the ring without its
+       (seventeen: epoll_pwait2's question nine, the realtime timerfd's arming five, the ring and the ring without its
        overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), the
        spinning io_uring loop (two), io_uring's refused submissions, the calls refused once the loop is up, three linux
        aio checks, one epoll check, linux aio's requests queued by a pass that makes no poll (four) and the key each is
@@ -4605,7 +4628,7 @@ int main(void) {
        (three) -- epoll's watcher started while the wait runs (one), epoll's restart (two), the clock of a loop slow to
        make (four; three in the build for size), the default loop made again after each way one ends (twelve; eleven
        there), a wall clock set just after the loop read it (three), a signal under EVFLAG_SIGNALFD (two) and the helper
-       of the cases whose pass has to wait (four): 152 on a host with them all, 138 in the build for size, whose linux
+       of the cases whose pass has to wait (four): 154 on a host with them all, 140 in the build for size, whose linux
        aio calls pass through ev.c's asm block (the wrappers are compiled wherever linux aio, io_uring or the clock
        syscall needs them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never

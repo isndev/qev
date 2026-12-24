@@ -2755,6 +2755,50 @@ static void test_refused_calls(void) {
 }
 #endif
 
+#ifdef __linux__
+/* ---- io_uring across a fork: the child's loop keeps its count of active watchers (QB-1284) ----
+ * ev_loop_fork makes the backend again in the child: the ring's own deadline timerfd and its watcher with it. The
+ * loop gives up one reference for that watcher as it starts it, so that it does not keep a run alive; made again
+ * without the reference taken back first, the loop's count of active watchers was one short after each fork, and the
+ * child's run over ONE timer ended at once, the timer unfired -- epoll and linux aio waited. One timer and nothing
+ * else here, so that the count is the timer's alone; an alarm ends a child that waits for ever. */
+static int uf_hit;
+static void uf_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; uf_hit = 1; ev_break(l, EVBREAK_ALL); }
+static void test_iouring_fork(void) {
+    const char *name = "io_uring: after fork and ev_loop_fork, the child's run over one 50 ms timer waits for it and fires it (QB-1284)";
+    struct ev_loop *l; ev_timer warm, t; struct sigaction chld, old_chld; pid_t pid, got; int status = 0;
+    if (!(ev_supported_backends() & EVBACKEND_IOURING)) { SKIP(name, "io_uring not compiled in"); return; }
+    l = ev_loop_new(EVBACKEND_IOURING);
+    if (!l) { SKIP(name, "io_uring unavailable at runtime"); return; }
+    ev_timer_init(&warm, stop_cb, 0.01, 0.0); ev_timer_start(l, &warm);
+    ev_run(l, 0); /* the loop works before the fork */
+    memset(&chld, 0, sizeof chld);
+    chld.sa_handler = SIG_DFL; /* its status is read: see the fork case below */
+    sigemptyset(&chld.sa_mask);
+    sigaction(SIGCHLD, &chld, &old_chld);
+    pid = fork();
+    if (pid == 0) {
+        ev_tstamp t0;
+        alarm(10);
+        ev_loop_fork(l);
+        uf_hit = 0;
+        ev_now_update(l); /* a timer is armed from the loop's time, which dates from the run before the fork */
+        ev_timer_init(&t, uf_cb, 0.05, 0.0); ev_timer_start(l, &t);
+        t0 = ev_time();
+        ev_run(l, 0);
+        _exit(uf_hit == 1 && ev_time() - t0 >= 0.04 ? 0 : uf_hit ? 2 : 1);
+    }
+    if (pid < 0) { sigaction(SIGCHLD, &old_chld, NULL); SKIP(name, "fork failed"); ev_loop_destroy(l); return; }
+    do got = waitpid(pid, &status, 0); while (got < 0 && errno == EINTR);
+    sigaction(SIGCHLD, &old_chld, NULL);
+    if (!(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0))
+        printf("        its process: %s %d (1: the run ended with the timer unfired; 2: it fired early; signal 14: it waited for ever)\n",
+               got == pid && WIFSIGNALED(status) ? "signal" : "exit", got != pid ? -1 : WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+    OK(got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, name);
+    ev_loop_destroy(l);
+}
+#endif
+
 #ifndef _WIN32
 /* ---- a real fork(): the child re-arms with ev_loop_fork and its loop works ---- */
 static int postfork_hit;
@@ -2862,6 +2906,7 @@ int main(void) {
     test_epoll_ns_wait();
     on_own_thread_case(test_iouring_fd_zero, "io_uring: descriptor 0");
     on_own_thread_case(test_iouring_thread_handoff, "io_uring: a loop handed between threads");
+    on_own_thread_case(test_iouring_fork, "io_uring: a loop across a fork");
 # ifdef QEV_TEST_SECCOMP
     on_own_thread_case(test_iouring_comes_up, "io_uring: a loop asked for it where the kernel gives it");
     test_refused_calls();

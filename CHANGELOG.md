@@ -129,6 +129,13 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
   nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
 
+- **io_uring: a loop keeps its count of active watchers across `ev_loop_fork` (qb Huly QB-1284).** The backend is made
+  again in the child, its deadline timerfd's watcher with it, and the reference the loop gives up for that watcher was
+  given up once more at each fork without being taken back: the count of active watchers was one short, and the child's
+  `ev_run` over one timer ended at once, the timer unfired, where epoll and linux aio waited. In v5.2.0 too.
+  `iouring_fork` takes the reference back before it stops the watcher. Case: `test-loops`, a child's run over one 50 ms
+  timer after `ev_loop_fork`.
+
 - **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
   stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
   that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no

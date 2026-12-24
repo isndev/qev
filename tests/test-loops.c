@@ -56,6 +56,7 @@ static void msleep(int ms) { Sleep((DWORD) ms); }
 #  include <linux/filter.h>
 #  include <linux/seccomp.h>
 #  include <stddef.h>
+#  include <sys/epoll.h>
 #  include <sys/prctl.h>
 #  include <sys/syscall.h>
 #  include <sys/timerfd.h>
@@ -2697,7 +2698,7 @@ static int rc_run(int nr, int nr2, int error, unsigned ask, unsigned expect) {
    where all of that works must get it: a question of the loop's own that refused a working kernel would turn every io_uring case of this
    suite into a skip. */
 static int rc_kernel_gives_iouring(void) {
-#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter) && EV_USE_IOURING
+#if defined(SYS_io_uring_setup) && defined(SYS_io_uring_enter)
     unsigned int      params[30]; /* struct io_uring_params: 120 octets; features is its sixth word */
     struct itimerspec its;
     int               ring, tfd, ok;
@@ -2718,7 +2719,11 @@ static int rc_kernel_gives_iouring(void) {
 static void test_iouring_comes_up(void) {
     const char *name = "io_uring: where the kernel gives a ring that keeps its overflow, takes an io_uring_enter of nothing and a timerfd_settime, a loop asked for io_uring gets it (QB-1284)";
     struct ev_loop *l;
-    if (!rc_kernel_gives_iouring()) { SKIP(name, "io_uring is not compiled in, or the kernel or a filter refuses one of those calls here"); return; }
+    if (!(ev_supported_backends() & EVBACKEND_IOURING)) { /* of the library linked, whatever this file was compiled with */
+        SKIP(name, rc_kernel_gives_iouring() ? "the kernel gives it, and this library has no io_uring backend: built without it" : "this library has no io_uring backend: built without it, or a kernel older than 5.6.1");
+        return;
+    }
+    if (!rc_kernel_gives_iouring()) { SKIP(name, "the kernel or a filter refuses one of those calls here, or this file was compiled without their numbers"); return; }
     l = ev_loop_new(EVBACKEND_IOURING | EVFLAG_NOENV);
     OK(l && ev_backend(l) == EVBACKEND_IOURING, name);
     if (l) ev_loop_destroy(l);
@@ -2739,6 +2744,22 @@ static int rc_kernel_gives_pwait2(void) {
     return 0;
 #endif
 }
+/* Whether the loop's clock is the monotonic one: with none -- a library built without it, or refused it -- its times are
+   the wall clock's, and once up it never arms io_uring's timerfd: a row that refuses that arming refuses nothing. The
+   first loop finds the clock; every case here runs after one. */
+static int rc_loop_clock_is_monotonic(void) {
+    struct timespec a, b; ev_tstamp now;
+# ifdef EV_MONOTONIC_CLOCK
+    clockid_t const id = EV_MONOTONIC_CLOCK;
+# else
+    clockid_t const id = CLOCK_MONOTONIC;
+# endif
+    if (clock_gettime(id, &a) != 0) return 0;
+    now = ev_clock_now();
+    if (clock_gettime(id, &b) != 0) return 0;
+    return now >= (ev_tstamp) a.tv_sec + (ev_tstamp) a.tv_nsec * 1e-9 - 1e-3 && now <= (ev_tstamp) b.tv_sec + (ev_tstamp) b.tv_nsec * 1e-9 + 1e-3;
+}
+#define RC_NO_ARMING "the loop's clock is the wall clock: it never arms io_uring's timerfd, and the row would refuse nothing"
 static void test_refused_calls(void) {
 #ifdef SYS_timerfd_settime64
 # define RC_TIMERFD_SETTIME64 SYS_timerfd_settime64
@@ -2959,6 +2980,7 @@ static void test_refusals_do_not_spin(void) {
         snprintf(name, sizeof name, "%s refused %s once the %s loop is up: the second of waiting that follows takes a few passes, no more than eight beyond the same loop's with no filter, and next to no processor time -- the refusal is not answered by trying again for ever (QB-1284)",
                  rows[c[k].row].call, c[k].ename, on);
         if (rows[c[k].row].nr == RC_PWAIT2 && !rc_kernel_gives_pwait2()) { SKIP(name, "the kernel has no epoll_pwait2: the row would refuse nothing"); continue; }
+        if (rows[c[k].row].nr == SYS_timerfd_settime && !rc_loop_clock_is_monotonic()) { SKIP(name, RC_NO_ARMING); continue; }
         if (control_passes[k] < 0) { SKIP(name, "without a filter the same process does not get a loop that serves here"); continue; }
         if (!c[k].got) { OK(0, name); continue; }
         if (c[k].r.code == 10) { SKIP(name, "no seccomp filter can be put on a process here"); continue; }
@@ -2993,6 +3015,7 @@ static void test_late_refusals(void) {
             snprintf(name, sizeof name, "%s refused %s by a seccomp filter put on once the loop is up: %s, six timers two milliseconds apart fire in order, its pipe is told and its 20 ms timer fires (QB-1284)",
                      rows[i].call, errors[e].name, rows[i].how);
             if (rows[i].nr == RC_PWAIT2 && !rc_kernel_gives_pwait2()) { SKIP(name, "the kernel has no epoll_pwait2: the row would refuse nothing"); continue; }
+            if (rows[i].nr == SYS_timerfd_settime && !rc_loop_clock_is_monotonic()) { SKIP(name, RC_NO_ARMING); continue; }
             if (control != 0) {
                 char why[200];
                 snprintf(why, sizeof why, "without a filter the same process does not get, or does not keep, the backend that makes the call here (it ended %d)", control);

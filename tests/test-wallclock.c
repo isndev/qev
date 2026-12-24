@@ -134,12 +134,15 @@ wc_on_alarm_late(int s) {
         ;
 }
 /* the loop's release callback: run before the backend's blocking calls -- right before each select(), once per round
-   before kqueue's kevent() and its retries --, the first of a try as its wait begins */
+   before kqueue's kevent() and its retries --, the first of a try as its wait begins; and the loop's time in that pass,
+   which its wait was sized from */
+static double wc_pass_time;
 static void
 wc_on_release(struct ev_loop *l) {
-    (void) l;
-    if (wc_released < 0.)
-        wc_released = monotonic();
+    if (wc_released < 0.) {
+        wc_released  = monotonic();
+        wc_pass_time = ev_now(l);
+    }
 }
 static void
 wc_timer_cb(struct ev_loop *l, ev_timer *w, int r) {
@@ -148,6 +151,12 @@ wc_timer_cb(struct ev_loop *l, ev_timer *w, int r) {
     (void) r;
     ++wc_fired;
 }
+
+/* A timer counts from the loop's time, and a host may stop the thread between that reading and a leg's own. So what a
+   pass must not be short of is timed from a reading made before the loop's (read_at), what it must not outlast from one
+   made after it. A stop inside the pass, once its wait is sized, makes that wait end as much later, and no reading
+   tells: a pass that ran past its bound is made again, three tries at most -- a wait made a whole wait too long is
+   that at every try. */
 
 /* A 0.4 s timer; SIGALRM every 30 ms from 30 ms into the wait, the first one's handler stepping the wall clock five
    seconds back: the wait made again is the whole wait, never more, and so is the rest of the pass, whatever interrupts
@@ -160,7 +169,9 @@ wc_timer_cb(struct ev_loop *l, ev_timer *w, int r) {
    at or after the try's first release -- the loop's release callback runs before the backend's blocking calls; a
    signal that landed between the arming and the wait stepped the clock before any wait was sized against it, and
    interrupted none -- and before 0.39 s. That first signal is the step and the retry that sees it at
-   once, so "one whole wait past the retry that saw the step" is measured from it. A try that did not
+   once, so "one whole wait past the retry that saw the step" is measured from it. The whole wait is what the timer had
+   left as the pass began, by the loop's own clock: a host may stop the thread between the timer's start and the pass,
+   which is then right to end that much sooner. A try that did not
    witness is made again, three tries at most, none witnessing a failure. SIGALRM is unblocked for the leg's own window,
    its handler installed first, and the mask put back: a harness may start this test with it blocked (the
    test is one thread). The timer is not asserted: the loop moves its timers by the step it sees, the time the wait
@@ -177,7 +188,7 @@ stepped_back_on(unsigned int flag, const char *backend, int in_sleep) {
     struct itimerval it, off;
     sigset_t         alarm, mask;
     ev_timer         t;
-    double           began, took = 0., landed = -1., waited = -1.;
+    double           began, took = 0., landed = -1., waited = -1., armed, whole = 0.4;
     int              tries;
     struct ev_loop  *l = ev_loop_new(flag | EVFLAG_NOENV);
     snprintf(name, sizeof name, "%s: the wall clock stepped back %s", backend,
@@ -211,6 +222,7 @@ stepped_back_on(unsigned int flag, const char *backend, int in_sleep) {
         wc_at      = -1.;
         ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
         ev_now_update(l);
+        armed = ev_now(l);
         ev_timer_init(&t, wc_timer_cb, 0.4, 0.);
         ev_timer_start(l, &t);
         wc_released = -1.;
@@ -222,6 +234,7 @@ stepped_back_on(unsigned int flag, const char *backend, int in_sleep) {
         ev_timer_stop(l, &t);
         landed = wc_at < 0. ? -1. : wc_at - began;
         waited = wc_released < 0. ? -1. : wc_released - began;
+        whole  = 0.4 - (wc_pass_time - armed);
         if (landed < 0.)
             snprintf(last, sizeof last, "never, the pass %.3f s", took);
         else if (waited < 0.)
@@ -235,8 +248,8 @@ stepped_back_on(unsigned int flag, const char *backend, int in_sleep) {
             break; /* in the sleep, which it cut short: a witness */
         else if (wc_at < wc_released)
             snprintf(last, sizeof last, "at %.3f s, before the wait began at %.3f s", landed, waited);
-        else if (landed >= 0.39)
-            snprintf(last, sizeof last, "at %.3f s, not before 0.39 s", landed);
+        else if (landed >= whole - 0.01)
+            snprintf(last, sizeof last, "at %.3f s, not before %.3f s", landed, whole - 0.01);
         else
             break; /* inside the first wait: a witness */
         printf("  NOTE  %s: try %d of 3: the signal landed %s: no witness\n", backend, tries, last);
@@ -250,16 +263,17 @@ stepped_back_on(unsigned int flag, const char *backend, int in_sleep) {
     } else if (in_sleep) {
         snprintf(name, sizeof name,
                  "%s: the wall clock stepped 5 s back in an io collect interval's sleep, a signal every 30 ms: the wait that "
-                 "follows is the planned one, never more, and the pass ends one planned wait past the step (%.3f s after the "
-                 "first signal at %.3f s, the wait from %.3f s)",
-                 backend, took - landed, landed, waited);
-        OK(took - landed >= 0.39 && took - landed < 1., name);
+                 "follows is the planned one, never more, and the pass ends one planned wait past the step (%.3f s, the "
+                 "plan %.3f s, after the first signal at %.3f s, the wait from %.3f s)",
+                 backend, took - landed, whole, landed, waited);
+        OK(took - landed >= whole - 0.01 && took - landed < 1., name);
     } else {
         snprintf(name, sizeof name,
                  "%s: the wall clock stepped 5 s back while the pass waits, a signal every 30 ms: the pass ends one "
-                 "whole wait past the retry that saw the step, never later (%.3f s after the first signal at %.3f s)",
-                 backend, took - landed, landed);
-        OK(took - landed >= 0.39 && took - landed < 1., name);
+                 "whole wait past the retry that saw the step, never later (%.3f s, the whole wait %.3f s, after the first "
+                 "signal at %.3f s)",
+                 backend, took - landed, whole, landed);
+        OK(took - landed >= whole - 0.01 && took - landed < 1., name);
     }
     ev_loop_destroy(l);
     wc_stepped = 0;
@@ -281,7 +295,7 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
     struct timeval   real;
     sigset_t         alarm, mask;
     ev_timer         t;
-    double           began, took = 0., landed = -1., waited = -1., loop_time;
+    double           read_at = 0., began = 0., took = 0., landed = -1., waited = -1., loop_time;
     int              tries;
     struct ev_loop  *l;
     gettimeofday(&real, NULL); /* through the double: wc_shift is 0 here, the real wall clock */
@@ -316,6 +330,7 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
         wc_at    = -1.;
         wc_fired = 0;
         ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+        read_at = monotonic();
         ev_now_update(l);
         ev_timer_init(&t, wc_timer_cb, 0.4, 0.);
         ev_timer_start(l, &t);
@@ -334,8 +349,10 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
             snprintf(last, sizeof last, "at %.3f s, the pass making no wait", landed);
         else if (wc_at < wc_released)
             snprintf(last, sizeof last, "at %.3f s, before the wait began at %.3f s", landed, waited);
-        else if (landed >= 0.39)
-            snprintf(last, sizeof last, "at %.3f s, not before 0.39 s", landed);
+        else if (landed + began - read_at >= 0.39)
+            snprintf(last, sizeof last, "at %.3f s, not before 0.39 s", landed + began - read_at);
+        else if (took >= 0.6 && took < 2.) /* seconds of it are the retries' own, judged at once */
+            snprintf(last, sizeof last, "at %.3f s, the pass %.3f s, not under 0.6 s", landed, took);
         else
             break; /* inside the wait: a witness */
         printf("  NOTE  %s: try %d of 3: the signal landed %s: no witness\n", backend, tries, last);
@@ -345,8 +362,8 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
     loop_time = ev_now(l);
     if (tries > 3) {
         snprintf(name, sizeof name,
-                 "%s: the wall clock before the epoch while the pass waits: the signal landed inside the wait in one of 3 "
-                 "tries (the last %s)",
+                 "%s: the wall clock before the epoch while the pass waits: the signal landed inside the wait, and the "
+                 "pass ended in time, in one of 3 tries (the last %s)",
                  backend, last);
         OK(0, name);
     } else {
@@ -355,7 +372,7 @@ before_the_epoch_on(unsigned int flag, const char *backend) {
                  "deadline under 0 is a deadline -- each retry waits the time left and the pass ends at its 0.4 s timer "
                  "(%.3f s, the first signal at %.3f s)",
                  backend, loop_time, took, landed);
-        OK(loop_time < 0. && took >= 0.39 && took < 0.6 && wc_fired == 1, name);
+        OK(loop_time < 0. && took + began - read_at >= 0.39 && took < 0.6 && wc_fired == 1, name);
     }
     ev_loop_destroy(l);
     wc_shift = 0;
@@ -396,14 +413,17 @@ overrun_sleep_on(unsigned int flag, const char *backend) {
     ev_set_loop_release_cb(l, wc_on_release, 0);
     /* the release callback is this leg's witness that a pass made NO wait: seen to run first, on a wait of 1 ms */
     wc_released = -1.;
-    ev_timer_init(&t, wc_timer_cb, 0.001, 0.);
-    ev_timer_start(l, &t);
-    ev_run(l, EVRUN_ONCE);
-    ev_timer_stop(l, &t);
+    for (tries = 1; tries <= 3 && wc_released < 0.; ++tries) { /* again: a host slower than the 1 ms leaves no wait */
+        ev_now_update(l);
+        ev_timer_init(&t, wc_timer_cb, 0.001, 0.);
+        ev_timer_start(l, &t);
+        ev_run(l, EVRUN_ONCE);
+        ev_timer_stop(l, &t);
+    }
     if (wc_released < 0.) {
         snprintf(name, sizeof name,
                  "%s: an io collect interval's sleep that overran the planned block: the loop's release callback runs as a "
-                 "wait begins (it did not: this leg cannot tell a pass that made no wait)",
+                 "wait begins (it did not in 3 tries: this leg cannot tell a pass that made no wait)",
                  backend);
         OK(0, name);
         ev_loop_destroy(l);
@@ -481,7 +501,7 @@ static void
 sleep_not_taken_on(unsigned int flag, const char *backend) {
     char            name[400], last[96] = "";
     ev_timer        t;
-    double          updated, began = 0., took = 0.;
+    double          read_at = 0., updated = 0., began = 0., took = 0.;
     int             tries;
     struct timespec nap = {0, 10 * 1000 * 1000};
     struct ev_loop *l   = ev_loop_new(flag | EVFLAG_NOENV);
@@ -499,6 +519,7 @@ sleep_not_taken_on(unsigned int flag, const char *backend) {
     for (tries = 1; tries <= 3; ++tries) {
         wc_fired = 0;
         ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+        read_at = monotonic();
         ev_now_update(l);
         updated = monotonic();
         ev_timer_init(&t, wc_timer_cb, 2., 0.);
@@ -509,9 +530,9 @@ sleep_not_taken_on(unsigned int flag, const char *backend) {
         ev_run(l, EVRUN_ONCE);
         took = monotonic() - began;
         ev_timer_stop(l, &t);
-        if (began - updated < 1.9)
+        if (began - read_at < 1.9)
             break; /* a wait of 0.1 s and more was left to make: a witness */
-        snprintf(last, sizeof last, "%.3f s after the loop's time was taken, its 2 s timer due or nearly", began - updated);
+        snprintf(last, sizeof last, "%.3f s after the loop's time was taken, its 2 s timer due or nearly", began - read_at);
         printf("  NOTE  %s: try %d of 3: the pass began %s: no witness\n", backend, tries, last);
     }
     if (tries > 3) {
@@ -526,7 +547,7 @@ sleep_not_taken_on(unsigned int flag, const char *backend) {
                  "takes no sleep, and its wait is no clock jump: it ends at its 2 s timer, which fires (the pass %.3f s, "
                  "%.3f s in all)",
                  backend, began - updated, took, began - updated + took);
-        OK(wc_fired == 1 && began - updated + took >= 1.98 && began - updated + took < 2.5, name);
+        OK(wc_fired == 1 && began - read_at + took >= 1.98 && began - updated + took < 2.5, name);
     }
     ev_loop_destroy(l);
 }
@@ -562,7 +583,7 @@ stepped_back_by_a_thread_on(unsigned int flag, const char *backend) {
     ev_timer          t;
     pthread_t         stepper;
     struct wc_stepper s;
-    double            began, took = 0., landed = -1., waited = -1.;
+    double            read_at = 0., began = 0., took = 0., landed = -1., waited = -1.;
     int               tries;
     struct ev_loop   *l = ev_loop_new(flag | EVFLAG_NOENV);
     snprintf(name, sizeof name, "%s: the wall clock stepped back by another thread while the pass waits", backend);
@@ -579,6 +600,7 @@ stepped_back_by_a_thread_on(unsigned int flag, const char *backend) {
     for (tries = 1; tries <= 3; ++tries) {
         __atomic_store_n(&wc_stepped, 0, __ATOMIC_RELAXED); /* the loop catching up in its start-up pass */
         ev_run(l, EVRUN_NOWAIT);                           /* the loop's own start-up done before the pass measured */
+        read_at = monotonic();
         ev_now_update(l);
         ev_timer_init(&t, wc_timer_cb, 0.4, 0.);
         ev_timer_start(l, &t);
@@ -602,16 +624,18 @@ stepped_back_by_a_thread_on(unsigned int flag, const char *backend) {
             snprintf(last, sizeof last, "at %.3f s, the pass making no wait (the pass %.3f s)", landed, took);
         else if (s.landed < wc_released)
             snprintf(last, sizeof last, "at %.3f s, before the wait began at %.3f s", landed, waited);
-        else if (landed >= 0.39)
-            snprintf(last, sizeof last, "at %.3f s, not before 0.39 s", landed);
+        else if (landed + began - read_at >= 0.39)
+            snprintf(last, sizeof last, "at %.3f s, not before 0.39 s", landed + began - read_at);
+        else if (took >= 0.6)
+            snprintf(last, sizeof last, "at %.3f s, the pass %.3f s, not under 0.6 s", landed, took);
         else
             break; /* inside the first wait: a witness */
         printf("  NOTE  %s: try %d of 3: the step landed %s: no witness\n", backend, tries, last);
     }
     if (tries > 3) {
         snprintf(name, sizeof name,
-                 "%s: the wall clock stepped back by another thread while the pass waits: the step landed inside the wait in "
-                 "one of 3 tries (the last %s)",
+                 "%s: the wall clock stepped back by another thread while the pass waits: the step landed inside the wait, "
+                 "and the pass ended in time, in one of 3 tries (the last %s)",
                  backend, last);
         OK(0, name);
     } else {
@@ -619,7 +643,7 @@ stepped_back_by_a_thread_on(unsigned int flag, const char *backend) {
                  "%s: the wall clock stepped 5 s back by another thread while the pass waits (no signal): the wait's own "
                  "timeout ends it, never a whole wait more (%.3f s, the step at %.3f s)",
                  backend, took, landed);
-        OK(took >= 0.39 && took < 0.6, name);
+        OK(took + began - read_at >= 0.39 && took < 0.6, name);
     }
     ev_loop_destroy(l);
     __atomic_store_n(&wc_stepped, 0, __ATOMIC_RELAXED);
@@ -657,7 +681,7 @@ stepped_back_at_a_removal_on(unsigned int flag, const char *backend) {
     ev_timer        t;
     ev_io           w;
     int             fds[2];
-    double          began, took = 0., stepped = -1.;
+    double          read_at = 0., began = 0., took = 0., stepped = -1.;
     int             tries;
     struct ev_loop *l = ev_loop_new(flag | EVFLAG_NOENV);
     snprintf(name, sizeof name, "%s: the wall clock stepped back as the pass submits a watcher's removal", backend);
@@ -683,6 +707,7 @@ stepped_back_at_a_removal_on(unsigned int flag, const char *backend) {
         ev_io_start(l, &w);
         ev_run(l, EVRUN_NOWAIT); /* its poll submitted: nothing to read */
         ev_io_stop(l, &w);       /* the remove is the next pass's first submit */
+        read_at = monotonic();
         ev_now_update(l);
         ev_timer_init(&t, wc_timer_cb, 0.4, 0.);
         ev_timer_start(l, &t);
@@ -699,6 +724,8 @@ stepped_back_at_a_removal_on(unsigned int flag, const char *backend) {
             snprintf(last, sizeof last, "nowhere: the pass made no release (the pass %.3f s)", took);
         else if (wc_releases < 2)
             snprintf(last, sizeof last, "at %.3f s, and no wait followed it (the pass %.3f s)", stepped, took);
+        else if (took >= 0.6)
+            snprintf(last, sizeof last, "at %.3f s, the pass %.3f s, not under 0.6 s", stepped, took);
         else
             break; /* at the submit, a wait after it: a witness */
         printf("  NOTE  %s: try %d of 3: the step landed %s: no witness\n", backend, tries, last);
@@ -706,7 +733,7 @@ stepped_back_at_a_removal_on(unsigned int flag, const char *backend) {
     if (tries > 3) {
         snprintf(name, sizeof name,
                  "%s: the wall clock stepped back as the pass submits a watcher's removal: the step landed at the submit, "
-                 "a wait after it, in one of 3 tries (the last %s)",
+                 "a wait after it that ended in time, in one of 3 tries (the last %s)",
                  backend, last);
         OK(0, name);
     } else {
@@ -714,7 +741,7 @@ stepped_back_at_a_removal_on(unsigned int flag, const char *backend) {
                  "%s: the wall clock stepped 5 s back as the pass submits a watcher's removal: the wait made again after "
                  "what changes nothing is never more than the whole wait (%.3f s, %d releases, the step at %.3f s)",
                  backend, took, wc_releases, stepped);
-        OK(took >= 0.39 && took < 0.6, name);
+        OK(took + began - read_at >= 0.39 && took < 0.6, name);
     }
     ev_set_loop_release_cb(l, 0, 0);
     ev_loop_destroy(l);

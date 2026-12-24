@@ -444,7 +444,9 @@ static double sr_seconds(void) {
 }
 /* one pass with a 100 ms timer after a watcher on a socket was stopped -- a byte sent after the stop (SR_LATE), told
    once and its byte left unread (SR_TOLD), nothing to read (SR_QUIET) -- or with no watcher ever started (SR_NONE, the
-   baseline): 1 and *took, *waits, *fired (the timer's calls in the pass); under 0 when the case could not be set up */
+   baseline): 1 and *took, *waits, *fired (the timer's calls in the pass); under 0 when the case could not be set up.
+   The timer counts from the loop's time, so *took does from a reading made just before it: a host that stops the
+   thread between the two takes nothing off the pass */
 static int sr_pass(int mode, double *took, int *waits, int *fired) {
     SOCKET a, b;
     if (tcp_pair(&a, &b)) return -1;
@@ -476,8 +478,8 @@ static int sr_pass(int mode, double *took, int *waits, int *fired) {
         ev_timer_init(&t, sr_timer_cb, 0.1, 0.0);
         sr_waits = sr_fired = 0;
         ev_set_loop_release_cb(l, sr_on_release, 0);
-        ev_now_update(l);
         double const began = sr_seconds();
+        ev_now_update(l);
         ev_timer_start(l, &t);
         ev_run(l, EVRUN_ONCE);
         *took = sr_seconds() - began;
@@ -502,13 +504,15 @@ static void test_stopped_readable_socket(void) {
                                       "a watcher stopped on a SOCKET whose byte it was told, left unread",
                                       "a watcher stopped on a SOCKET, a byte arriving after the stop"};
     double took[4][SR_RUNS];
-    int    at_once[4] = {0}, unfired[4] = {0}, waits_min[4], waits_max[4] = {0}, setup = 1;
+    int    at_once[4] = {0}, unfired[4] = {0}, waits_min[4], waits_max[4] = {0}, setup = 1, again = 0;
     char   text[640];
     for (int m = 0; m < 4; ++m) waits_min[m] = 1 << 30;
     for (int i = 0; i < SR_RUNS && setup == 1; ++i)
         for (int m = SR_LATE; m >= SR_NONE && setup == 1; --m) { /* interleaved: a drift of the host meets every leg */
             int waits = 0, fired = 0;
-            setup = sr_pass(m, &took[m][i], &waits, &fired);
+            do /* made again, ten times in all: the host stopped the thread for the timer's whole 100 ms, and left no wait */
+                setup = sr_pass(m, &took[m][i], &waits, &fired);
+            while (setup == 1 && waits == 0 && fired && took[m][i] >= 0.1 && again++ < 10);
             if (setup != 1) break;
             if (took[m][i] < 0.05) ++at_once[m];
             if (fired == 0) ++unfired[m];

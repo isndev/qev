@@ -214,6 +214,13 @@ static int                ur_busy_seen, ur_busy_given;
    kernel answers it when a signal is pending and it has no event to give (where ev.c makes the call through here: not
    through its own asm block) */
 static int aio_asked_interrupted;
+/* and io_submit takes that many requests at a time when set, and the cancels are counted, those of a request whose key
+   is not the kernel's 0 beside them: io_cancel refuses such a request, one in flight as well */
+#if EV_USE_LINUXAIO
+#include <linux/aio_abi.h>
+static long aio_takes;
+static int  aio_cancels, aio_cancels_keyed;
+#endif
 static long
 qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
     long r;
@@ -239,6 +246,15 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
 #ifdef SYS_io_submit
     if (nr == SYS_io_submit && lf_refuses(LF_AIO_SUBMIT))
         return -1;
+#endif
+#if EV_USE_LINUXAIO
+    if (nr == SYS_io_submit && aio_takes && b > aio_takes)
+        b = aio_takes;
+    if (nr == SYS_io_cancel) {
+        struct iocb *volatile asked = (struct iocb *) b; /* through a volatile, as below */
+        ++aio_cancels;
+        aio_cancels_keyed += asked->aio_key != 0;
+    }
 #endif
 #ifdef SYS_io_getevents
     if (nr == SYS_io_getevents && lf_refuses(LF_AIO_GETEVENTS))
@@ -1450,7 +1466,224 @@ static int host_makes_inotify(void) {
 #endif
 }
 
+#if EV_USE_LINUXAIO
+#include <sys/socket.h>
+/* Linux aio, a request queued by a pass that makes no poll (EVRUN_NOPOLL; Huly QB-1284). linuxaio_poll() alone submits
+   the queue, so what that pass reified is still queued when the program stops, closes, changes or opens again behind
+   it. Two descriptors queued so, a quiet pipe watched beside them (a non-blocking pass over no descriptor polls
+   nothing), then:
+   AQ_CLOSED: the first is stopped and its stop reified, the second then stopped, both closed, and a pass polls: nothing
+   was left to submit for them, where io_submit refused the closed number and the loop's assertion ended the process;
+   AQ_LET_GO: stopped, a pass polls, then closed: the peer sees the end of the stream, where a poll for no event held
+   the file open;
+   AQ_CHANGED: the first asks for writing instead, and is told; the second is started again as it was, a pass polls,
+   it is stopped and closed: the peer sees the end, where the second of two polls in flight held the file open;
+   AQ_REUSED: both closed and their numbers given to new pairs, the first's stop reified before: the first's byte is
+   told once; the second is stopped and closed, and its peer sees the end.
+   Returns 1 when it held, 2 when the two were not queued as the case begins (no witness), 3 when a request of theirs
+   was left in the queue or was there twice, 4 when a peer did not see the end within 2 s, 5 when a watcher was not told
+   what it asked for, once; -1 with no linux aio loop, pipe or socket. Each in a process of its own. */
+enum { AQ_CLOSED, AQ_LET_GO, AQ_CHANGED, AQ_REUSED, AQ_MODES };
+static int  aq_mode, aq_told, aq_events;
+static void aq_cb(struct ev_loop *l, ev_io *w, int r) {
+    char c;
+    ++aq_told;
+    aq_events |= r;
+    if (r & EV_READ && read(w->fd, &c, 1) != 1)
+        aq_told += 100; /* told with nothing to read */
+    if (r & EV_WRITE)
+        ev_io_stop(l, w);
+}
+static int aq_sees_end(int peer) {
+    struct pollfd p = {peer, POLLIN, 0};
+    char          c;
+    return poll(&p, 1, 2000) == 1 && read(peer, &c, 1) == 0;
+}
+/* the pair closed, and a new one made whose first end has the same number */
+static int aq_reuse(int *pair) {
+    int const number = pair[0];
+    int       fresh[2];
+    close(pair[0]);
+    close(pair[1]);
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fresh) != 0)
+        return 0;
+    if (fresh[1] == number) { /* its ends are alike: the one with the number is watched */
+        pair[0] = fresh[1];
+        pair[1] = fresh[0];
+        return 1;
+    }
+    if (fresh[0] != number) {
+        if (dup2(fresh[0], number) != number)
+            return 0;
+        close(fresh[0]);
+    }
+    pair[0] = number;
+    pair[1] = fresh[1];
+    return 1;
+}
+static int linuxaio_queue_unpolled(double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    int             quiet[2], a[2], b[2], queued, i;
+    ev_io           q, wa, wb;
+    (void) took;
+    if (!l || pipe(quiet) != 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, a) != 0
+        || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, b) != 0)
+        return -1; /* the process ends: nothing to give back */
+    ev_io_init(&q, lb_io_cb, quiet[0], EV_READ); ev_io_start(l, &q);
+    ev_run(l, EVRUN_NOWAIT);
+    ev_io_init(&wa, aq_cb, a[0], EV_READ); ev_io_start(l, &wa);
+    ev_io_init(&wb, aq_cb, b[0], EV_READ); ev_io_start(l, &wb);
+    ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+    if (l->linuxaio_submitcnt != 2)
+        return 2;
+    aq_told = aq_events = 0;
+    if (aq_mode == AQ_CLOSED) {
+        ev_io_stop(l, &wa);
+        ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL); /* the second's request takes the first's place in the queue */
+        ev_io_stop(l, &wb);
+        ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+        queued = l->linuxaio_submitcnt;
+        close(a[0]);
+        close(b[0]);
+        ev_run(l, EVRUN_NOWAIT);
+        return queued == 0 ? 1 : 3;
+    }
+    if (aq_mode == AQ_LET_GO) {
+        ev_io_stop(l, &wa);
+        ev_io_stop(l, &wb);
+        ev_run(l, EVRUN_NOWAIT);
+        close(a[0]);
+        close(b[0]);
+        return aq_sees_end(a[1]) && aq_sees_end(b[1]) ? 1 : 4;
+    }
+    ev_io_stop(l, &wa);
+    ev_io_stop(l, &wb);
+    if (aq_mode == AQ_CHANGED)
+        ev_io_set(&wa, a[0], EV_WRITE);
+    else {
+        ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL); /* both stops reified; the first's number started again after it */
+        ev_io_set(&wb, b[0], EV_READ);
+        ev_io_start(l, &wb);
+        ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL); /* the second queued again, then stopped with no pass before it closes */
+        ev_io_stop(l, &wb);
+        if (!aq_reuse(a) || !aq_reuse(b))
+            return -1;
+        ev_io_set(&wa, a[0], EV_READ);
+    }
+    ev_io_set(&wb, b[0], EV_READ);
+    ev_io_start(l, &wa);
+    ev_io_start(l, &wb);
+    ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+    queued = l->linuxaio_submitcnt;
+    ev_run(l, EVRUN_NOWAIT);
+    if (aq_mode == AQ_REUSED && write(a[1], "x", 1) != 1)
+        return -1;
+    for (i = 0; i < 2000 && !aq_told; ++i) {
+        ev_run(l, EVRUN_NOWAIT);
+        if (!aq_told)
+            msleep(1);
+    }
+    for (i = 0; i < 20; ++i)
+        ev_run(l, EVRUN_NOWAIT); /* and not told again */
+    ev_io_stop(l, &wb);
+    ev_run(l, EVRUN_NOWAIT);
+    close(b[0]);
+    if (!aq_sees_end(b[1]))
+        return 4;
+    if (aq_told != 1 || aq_events != (aq_mode == AQ_CHANGED ? EV_WRITE : EV_READ))
+        return 5;
+    return queued == 2 ? 1 : 3;
+}
+
+#ifndef ev_syscall
+/* The key a request is queued under is its place there, and io_cancel takes a request whose key is the kernel's 0
+   alone. Three pipes' requests queued, the first taken out by a stop and queued again; then submitted one at a time,
+   the second refused once with ak_error: EINVAL (its descriptor handed to epoll), EAGAIN (a new context, every request
+   armed again) or EBADF (its watcher killed). The three stopped after it: one cancel for each request the kernel took
+   and still holds, none for another. Started again, each is told its byte, once. The keys are read after every step.
+   Returns 1 when it held, 2 when the queue or the refusal was not what the case needs (no witness), 3 when a key was
+   wrong in the queue, 4 when one was wrong after the refusal, 5 when a cancel was asked under a key, or for a request
+   the kernel does not hold, or was not asked, 6 when a pipe was not told once; -1 with no linux aio loop or pipe. */
+static int  ak_error, ak_told[3];
+static void ak_cb(struct ev_loop *l, ev_io *w, int r) {
+    char c;
+    (void) l;
+    if (!(r & EV_ERROR) && read(w->fd, &c, 1) == 1)
+        ++ak_told[(int) (intptr_t) w->data];
+}
+/* whether every queued request has its place for key, and every other one 0 */
+static int ak_hold(struct ev_loop *l) {
+    int i, keyed = 0;
+    for (i = 0; i < l->linuxaio_iocbpmax; ++i)
+        keyed += l->linuxaio_iocbps[i]->io.aio_key != 0;
+    for (i = 0; i < l->linuxaio_submitcnt; ++i)
+        if (l->linuxaio_submits[i]->aio_key != (unsigned) i + 1U)
+            return 0;
+    return keyed == l->linuxaio_submitcnt;
+}
+static int linuxaio_queue_keys(double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    int             quiet[2], p[3][2], i;
+    ev_io           q, w[3];
+    (void) took;
+    if (!l || pipe(quiet) != 0 || pipe(p[0]) != 0 || pipe(p[1]) != 0 || pipe(p[2]) != 0)
+        return -1; /* the process ends: nothing to give back */
+    ev_io_init(&q, lb_io_cb, quiet[0], EV_READ); ev_io_start(l, &q);
+    ev_run(l, EVRUN_NOWAIT);
+    for (i = 0; i < 3; ++i) {
+        ev_io_init(&w[i], ak_cb, p[i][0], EV_READ);
+        w[i].data = (void *) (intptr_t) i;
+        ev_io_start(l, &w[i]);
+    }
+    ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+    if (l->linuxaio_submitcnt != 3)
+        return 2;
+    if (!ak_hold(l))
+        return 3;
+    ev_io_stop(l, &w[0]);
+    ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+    if (l->linuxaio_submitcnt != 2 || !ak_hold(l))
+        return 3;
+    ev_io_start(l, &w[0]);
+    ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+    if (l->linuxaio_submitcnt != 3 || !ak_hold(l))
+        return 3;
+    aio_cancels = aio_cancels_keyed = 0;
+    aio_takes = 1;
+    lf_set(LF_AIO_SUBMIT, ak_error, 1, 1);
+    ev_run(l, EVRUN_NOWAIT);
+    aio_takes = 0;
+    if (lf_given[LF_AIO_SUBMIT] != 1)
+        return 2;
+    if (!ak_hold(l))
+        return 4;
+    for (i = 0; i < 3; ++i)
+        ev_io_stop(l, &w[i]);
+    ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+    if (!ak_hold(l))
+        return 4;
+    if (aio_cancels != (ak_error == EAGAIN ? 0 : 2) || aio_cancels_keyed)
+        return 5;
+    for (i = 0; i < 3; ++i)
+        ev_io_start(l, &w[i]);
+    ev_run(l, EVRUN_NOWAIT);
+    for (i = 0; i < 3; ++i)
+        if (write(p[i][1], "x", 1) != 1)
+            return -1;
+    for (i = 0; i < 2000 && ak_told[0] + ak_told[1] + ak_told[2] < 3; ++i) {
+        ev_run(l, EVRUN_NOWAIT);
+        msleep(1);
+    }
+    ev_run(l, EVRUN_NOWAIT);
+    return !ak_hold(l) ? 4 : ak_told[0] == 1 && ak_told[1] == 1 && ak_told[2] == 1 ? 1 : 6;
+}
+#endif
+#endif
+
 #if !EV_USE_LINUXAIO
+enum { AQ_CLOSED, AQ_LET_GO, AQ_CHANGED, AQ_REUSED, AQ_MODES };
+static int aq_mode;
+static int linuxaio_queue_unpolled(double *took) { (void) took; return -1; }
 static int lb_fired, lf_told, lf_events;
 static int linuxaio_stale_in_ring(double *took) { (void) took; return -1; }
 static int linuxaio_stale_wake(double *took) { (void) took; return -1; }
@@ -3109,6 +3342,44 @@ static void getevents_refused_group(void *p) {
             free(fds);
         }
 
+    /* the same entry refused in a pass whose completions tell nothing: 300 quiet descriptors stopped at once -- a
+       removal each and the poll it cancels, more than the queue holds, none of them for a watcher -- under a blocking
+       pass over a 0.2 s timer. The refusal is noted and that pass ends; where it went on, the ring stayed readable and
+       nothing told ended the wait: the entry asked again, refused, for the whole of the timer's time. Told by the count
+       of the refusals, which no load moves. */
+    for (a = 1; a < sizeof answers / sizeof answers[0]; ++a) {
+        struct ev_loop *l;
+        ev_timer        t;
+        ev_tstamp       began = 0., took = -1.;
+        int             ok, i;
+        snprintf(name, sizeof name, "io_uring: 300 descriptors stopped at once, the entry that asks for the backlog %s in the blocking pass that follows", answers[a].name);
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur < 2 * 300 + 64) {
+            SKIP(name, "not enough descriptors");
+            continue;
+        }
+        ++*expected;
+        l  = lf_loop(EVBACKEND_IOURING);
+        ok = l && bz_watch(l, 300, 0);
+        if (ok) {
+            ev_run(l, EVRUN_NOWAIT); /* their polls in flight */
+            for (i = 0; i < 300; ++i)
+                ev_io_stop(l, &bz_w[i]);
+            lf_set(LF_GETEVENTS, answers[a].error, 0, 0);
+            rq_ticks = 0;
+            ev_now_update(l);
+            began = ev_time();
+            ev_timer_init(&t, rq_tick_cb, 0.2, 0.); ev_timer_start(l, &t);
+            while (!rq_ticks && ev_time() - began < 3.)
+                ev_run(l, EVRUN_ONCE);
+            took = ev_time() - began;
+            ev_timer_stop(l, &t);
+        }
+        snprintf(name + strlen(name), sizeof name - strlen(name), ": refused %d time(s), the loop goes on as an epoll loop (backend %u) and its 0.2 s timer fires (%.3f s, %d time(s)), no error (%d; QB-1284)",
+                 lf_given[LF_GETEVENTS], l ? ev_backend(l) : 0, took, rq_ticks, rq_syserrs);
+        OK(ok && lf_given[LF_GETEVENTS] == 1 && ev_backend(l) == EVBACKEND_EPOLL && rq_ticks == 1 && took >= 0.19 && rq_syserrs == 0, name);
+        lf_end(l);
+    }
+
     /* an errno of the call's own, one member of each list no other case holds, planted once: the error it was, and
        the loop on its backend still */
     {
@@ -3461,6 +3732,60 @@ int main(void) {
             snprintf(name, sizeof name, "linux aio, order A: a cancelled poll's event found in the ring as a blocking pass begins ends no pass: it waits its 0.1 s timer (%.3f s, QB-1283)", took);
             OK(took >= 0.05 && lb_fired == 1, name);
         }
+        for (aq_mode = AQ_CLOSED; aq_mode < AQ_MODES; ++aq_mode) {
+            static const char *const held[AQ_MODES] = {
+                "stopped and closed before the pass that polls, it is not submitted: the loop goes on",
+                "stopped, then closed after the pass that polls, its file is let go: the peer sees the end of the stream",
+                "asked for writing it is told that; started again it is polled once: stopped and closed, its peer sees the end of the stream",
+                "closed and its number given to a new pair, it is polled once: a byte is told once; stopped and closed, its peer sees the end of the stream"};
+            static const char *const failed[] = {"", "", "the two were not queued: no witness", "left in the queue, or there twice", "the peer did not see the end within 2 s",
+                                                 "a watcher not told what it asked for, once"};
+            char leg[420];
+            r = run_isolated(linuxaio_queue_unpolled, &took);
+            if (r == -1 && aio_offered()) {
+                printf("  NOTE  linux aio, a request queued by a pass that makes no poll: its loop refused once, asked again\n");
+                r = run_isolated(linuxaio_queue_unpolled, &took);
+            }
+            if (r == -1 && !aio_offered()) {
+                SKIP("linux aio: a request queued by a pass that makes no poll", "the kernel no longer grants a linux aio loop: its io_setup quota was taken meanwhile");
+                continue;
+            }
+            expected += 1;
+            snprintf(leg, sizeof leg, "linux aio: a request queued by a pass that makes no poll (EVRUN_NOPOLL): %s%s%s (QB-1284)", held[aq_mode], r == 1 ? "" : " -- ",
+                     r == 1 ? "" : r >= 2 && r <= 5 ? failed[r] : r == -6 ? "its process ended without a verdict" : "no loop, socket or process, or it did not end cleanly");
+            OK(r == 1, leg);
+        }
+#if EV_USE_LINUXAIO && !defined(ev_syscall)
+        for (int refusal = 0; refusal < 3; ++refusal) {
+            static int const         errors[3] = {EINVAL, EAGAIN, EBADF};
+            static const char *const after[3]  = {"EINVAL, its descriptor handed to epoll", "EAGAIN, every request armed again", "EBADF, its watcher killed"};
+            static const char *const failed[]  = {"", "", "not queued, or not refused: no witness", "a key wrong in the queue", "a key wrong after the refusal",
+                                                  "a cancel under a key, for a request the kernel does not hold, or missing", "a pipe not told once"};
+            char leg[420];
+            snprintf(leg, sizeof leg, "linux aio: a request's key is its place while it is queued and 0 otherwise, one submission of three refused %s", after[refusal]);
+#ifndef NDEBUG
+            if (errors[refusal] == EBADF) {
+                SKIP(leg, "this build's assertion ends the process at that refusal");
+                continue;
+            }
+#endif
+            ak_error = errors[refusal];
+            r        = run_isolated(linuxaio_queue_keys, &took);
+            if (r == -1 && aio_offered()) {
+                printf("  NOTE  %s: its loop refused once, asked again\n", leg);
+                r = run_isolated(linuxaio_queue_keys, &took);
+            }
+            if (r == -1 && !aio_offered()) {
+                SKIP(leg, "the kernel no longer grants a linux aio loop: its io_setup quota was taken meanwhile");
+                continue;
+            }
+            expected += 1;
+            snprintf(leg + strlen(leg), sizeof leg - strlen(leg), ": a cancel for each request the kernel holds and no other, under the key 0, and each told once when started again%s%s (QB-1284)",
+                     r == 1 ? "" : " -- ", r == 1 ? "" : r >= 2 && r <= 6 ? failed[r] : r == -6 ? "its process ended without a verdict" : "no loop, pipe or process, or it did not end cleanly");
+            OK(r == 1, leg);
+        }
+#endif
+        took = 0.;
         order_b_verdict(linuxaio_stale_wake, "linux aio, order B",
                         "a poll of an older generation completing mid-sleep (ring empty as the pass began, the event consumed in it) ends no pass: it sleeps on to its 0.3 s timer",
                         &expected);
@@ -3625,13 +3950,14 @@ int main(void) {
     /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, the calls a loop asks once
        (fifteen: epoll_pwait2's question seven, the realtime timerfd's arming five, the ring and the ring without its
        overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), the
-       spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty-one), three linux aio checks, one epoll
-       check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
-       fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 116 on a host
-       with them all (107 in the build for size, whose linux aio calls pass through ev.c's asm block), 92 without linux
-       aio, 107 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
-       needs them), one fewer of each in a build without ev_embed. A group skips only where the
+       spinning io_uring loop (two), io_uring's refused submissions, the calls refused once the loop is up, three linux
+       aio checks, one epoll check, linux aio's requests queued by a pass that makes no poll (four) and the key each is
+       queued under (three, where the calls pass through libc; the EBADF one skipped where assertions are compiled in),
+       then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the fallback
+       served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain rests on
+       (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 125 on a host with them
+       all, 113 in the build for size, whose linux aio calls pass through ev.c's asm block (the wrappers are compiled
+       wherever linux aio, io_uring or the clock syscall needs them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks
        that the host can give, inotify's files under /tmp, epoll compiled in, epoll_pwait2 and a ring that keeps its

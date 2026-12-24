@@ -29,9 +29,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   its completions told and does not tell the deadline timerfd's apart: only a blocking pass reads those (see the
   blocking-pass entries under Fixed), and its drain is a copy of its own. Instructions per `ev_run (loop,
   EVRUN_NOWAIT)`, v5.2.0 then now, counted with callgrind on x86-64: over a quiet descriptor 293 then 261 with g++ 14
-  and 309 then 282 with clang 19; over one ready descriptor 572 then 570, and 603 then 578; over eight 2154 then 2152,
-  and 2150 then 2083. The blocking pass is the same code in a function of its
-  own: 2 instructions a pass more with g++ 14, 14 with clang 19.
+  and 309 then 285 with clang 19; over one ready descriptor 572 then 570, and 603 then 581; over eight 2154 then 2159
+  -- one of them a descriptor is a padding `nop` g++ puts before the walk of its watchers --, and 2150 then 2086. The
+  blocking pass is the same code in a function of its own: 2 instructions a pass more with g++ 14, 14 with clang 19.
   Cases: `test-loops` holds a non-blocking and a blocking pass over 300 ready descriptors, more than the completion
   queue holds -- every one told again and again, no blocking pass waiting --, and `test-linux-internals` a non-blocking
   pass that begins with `IORING_SQ_TASKRUN` up, a pipe another thread made readable: it enters the kernel once and
@@ -42,7 +42,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   descriptors cost it 1143 instructions where v5.2.0's cost 1138. The address is read once and a pointer walks the
   events, entered only when the wait gave some. Instructions per `ev_run (loop, EVRUN_NOWAIT)`, v5.2.0 then now, over
   a quiet descriptor, one ready, eight ready, one timer due and eight due, counted with callgrind on x86-64: clang 19,
-  332 then 328, 438 then 434, 1138 then 1113, 446 then 442, 1583 then 1579; g++ 14, 318 then 316, 431 then 426, 1166
+  332 then 331, 438 then 437, 1138 then 1116, 446 then 445, 1583 then 1582; g++ 14, 318 then 316, 431 then 426, 1166
   then 1140, 437 then 435, 1638 then 1636. With g++ a pass with no event costs two instructions more than the indexed
   walk did -- it keeps the wait's timeout on the stack across the pass -- and a pass over eight ready six fewer.
 
@@ -267,9 +267,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   build, and EBADF, ELOOP or EINVAL in a build without assertions. An `EV_ERROR` callback that starts its watcher again
   on a descriptor still refused has it told again at the next pass (below). The wait was then computed as if nothing
   were pending, and the pass slept its whole timeout -- the next timer, or `MAX_BLOCKTIME` -- before telling the kill.
-  `ev_run` compares the pending count across `fd_reify` on a pass that can wait, and cuts that pass's wait when the
-  reify added to it; what was pending before is left as it was. `test-linux-internals` holds it (`epoll_ctl` refusing a
-  pipe with ENOSPC beside a 0.5 s timer).
+  `ev_run` now lets no pass wait whose `fd_reify` left something in the change list: a killed descriptor is put at its
+  end, whether it had a place there or not. One comparison on a pass that can wait, and what was pending before is left
+  as it was. `test-linux-internals` holds it (`epoll_ctl` refusing a pipe with ENOSPC beside a 0.5 s timer; on
+  io_uring, a closed descriptor read as such under a reify that had still to change it). With it, the wait for the
+  deadline and the refused calls (the entries of the same tickets), a blocking pass over one ready descriptor costs 28
+  instructions more than v5.2.0's on epoll with g++ 14 and 37 with clang 19, 32 and 24 on io_uring.
 - **A watcher its `EV_ERROR` callback starts again is asked for again (qb Huly QB-1283).** `fd_kill` stops a refused
   descriptor's watchers and feeds them `EV_ERROR`; one the callback starts again with `ev_io_start` alone -- the same
   descriptor, the same events -- left the next `fd_reify` nothing that changed, and `backend_modify` was never called

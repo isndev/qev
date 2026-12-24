@@ -307,6 +307,7 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2392,6 +2393,8 @@ static struct ev_loop *bz_loop(void) {
 }
 static void bz_plan(unsigned long long plan) { ur_busy_plan = plan; ur_busy_seen = ur_busy_given = 0; }
 #if EV_USE_IOURING
+static int  bz_errors;
+static void bz_error_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; bz_errors += (r & EV_ERROR) != 0; }
 /* The polls of the descriptors [from, to) cancelled behind the loop's back: a POLL_REMOVE each, submitted through the
    loop's own ring with the descriptor's generation left as it is, so that each poll ends -ECANCELED at the generation
    the loop expects -- a completion that has the loop arm the descriptor again and feeds no event, as the kernel's own
@@ -2429,7 +2432,7 @@ static void refused_submission_group(void *p) {
         SKIP("io_uring: a submission refused while completions that overflowed wait", "not enough descriptors for 300 pipes");
         return;
     }
-    *expected += 7;
+    *expected += 8;
 
     /* the queue read after a refusal holds only completions that tell nothing -- four polls cancelled behind the
        loop's back and of an older generation since: their removes' own answers and their cancelled polls --: the
@@ -2599,6 +2602,46 @@ static void refused_submission_group(void *p) {
         snprintf(name, sizeof name, "io_uring: a blocking pass whose reify is refused its submission EBUSY and reads a hundred cancelled polls -- descriptors to arm again, no event to feed -- does not wait on them (%.3f s of its 0.5 s timer, the timer fired %d time(s)), and the next pass arms them: a byte on each (%d written) is told (the least told: %d), no error (%d; QB-1284)",
                  took, rq_ticks, wrote, least, errors);
         OK(ok && errors == 0 && took >= 0. && took < 0.25 && rq_ticks == 0 && wrote == 100 && least >= 1, name);
+    }
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
+
+    /* and one that kills a descriptor whose change that reify has still to make: watched for reading, its poll left
+       unsubmitted by a pass that makes no poll, a second watcher started on it behind 130 quiet descriptors, and closed.
+       The reify's first submission has the poll of the closed descriptor answered EBADF, the second is refused and reads
+       it: both watchers are stopped and told EV_ERROR, by that pass -- it must not wait its 0.5 s timer first. */
+    l  = bz_loop();
+    {
+        ev_timer  t;
+        ev_tstamp began = 0., took = -1.;
+        ev_io     reads, writes;
+        int       pair[2];
+        ok = l && socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) == 0;
+        bz_errors = 0;
+        if (ok) {
+            ev_io_init(&reads, bz_error_cb, pair[0], EV_READ); ev_io_start(l, &reads);
+            ev_run(l, EVRUN_NOWAIT | EVRUN_NOPOLL);
+            ok = bz_watch(l, 130, 0);
+            ev_io_init(&writes, bz_error_cb, pair[0], EV_WRITE); ev_io_start(l, &writes);
+            close(pair[0]);
+        }
+        if (ok) {
+            rq_ticks = 0;
+            ev_now_update(l);
+            ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
+            bz_plan(1ULL << 1);
+            began = ev_time();
+            ev_run(l, EVRUN_ONCE);
+            took = ev_time() - began;
+            ev_timer_stop(l, &t);
+            close(pair[1]);
+        }
+        given = ur_busy_given; errors = rq_syserrs;
+        snprintf(name, sizeof name, "io_uring: a blocking pass whose reify is refused its submission EBUSY (%d refusal(s)) and reads that a descriptor it has still to change is closed stops its two watchers and tells them EV_ERROR (%d told) without waiting (%.3f s of its 0.5 s timer, the timer fired %d time(s)), no error of its own (%d; QB-1284)",
+                 given, bz_errors, took, rq_ticks, errors);
+        OK(ok && given == 1 && errors == 0 && took >= 0. && took < 0.25 && rq_ticks == 0 && bz_errors == 2, name);
     }
     ev_set_syserr_cb(0);
     bz_plan(0);
@@ -3955,8 +3998,8 @@ int main(void) {
        queued under (three, where the calls pass through libc; the EBADF one skipped where assertions are compiled in),
        then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the fallback
        served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain rests on
-       (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 125 on a host with them
-       all, 113 in the build for size, whose linux aio calls pass through ev.c's asm block (the wrappers are compiled
+       (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 126 on a host with them
+       all, 114 in the build for size, whose linux aio calls pass through ev.c's asm block (the wrappers are compiled
        wherever linux aio, io_uring or the clock syscall needs them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks

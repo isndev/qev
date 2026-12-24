@@ -967,6 +967,11 @@ convenient, in which case it is fully supported.
 Returns one of the C<EVBACKEND_*> flags indicating the event backend in
 use.
 
+The answer can change during a loop's life: an io_uring or linux aio loop
+that is refused one of its own calls -- a seccomp filter put on the process
+once the loop is up -- goes on as an epoll loop, and answers
+C<EVBACKEND_EPOLL> from its next pass on.
+
 =item ev_tstamp ev_now (loop)
 
 Returns the current "event loop time", which is the time the event loop

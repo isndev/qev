@@ -116,6 +116,7 @@ static int  qev_test_epoll_create(int size) { return lf_refuses(LF_EPOLL_CREATE)
 static int qev_test_poll(struct pollfd *fds, nfds_t n, int timeout) { return lf_refuses(LF_POLL) ? -1 : poll(fds, n, timeout); }
 #define poll qev_test_poll
 static int ew_write_fd = -1;
+static int ew_foreign; /* the next wait that gives events gives one more first: of a descriptor far out of range */
 static int
 qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout) {
     if (lf_refuses(LF_EPOLL_WAIT))
@@ -126,6 +127,15 @@ qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int tim
         ew_write_fd      = -1;
         if (write(master, "z\n", 2) != 2)
             ew_write_fd = -2; /* the line was not written: the leg says so */
+    }
+    if (ew_foreign && n >= 1 && n < maxevents) {
+        int k;
+        for (k = n; k > 0; --k)
+            events[k] = events[k - 1];
+        events[0].events   = EPOLLIN;
+        events[0].data.u64 = 0x7ffffff0u;
+        ew_foreign = 0;
+        return n + 1;
     }
     return n;
 }
@@ -2186,7 +2196,40 @@ static void refused_submission_group(void *p) {
         SKIP("io_uring: a submission refused while completions that overflowed wait", "not enough descriptors for 300 pipes");
         return;
     }
-    *expected += 6;
+    *expected += 7;
+
+    /* the queue read after a refusal holds only completions that tell nothing -- four polls cancelled behind the
+       loop's back and of an older generation since: their removes' own answers and their cancelled polls --: the
+       blocking pass refused in its own submission is not cut for them, and waits for its 50 ms timer */
+    l  = bz_loop();
+    ok = l && bz_watch(l, 4, 0);
+    {
+        ev_timer  t;
+        ev_tstamp began = 0., took = -1.;
+        if (ok) {
+            ev_run(l, EVRUN_NOWAIT);
+            bz_cancel_polls(l, 0, 4);
+            for (i = 0; i < 4; ++i)
+                ++l->anfds[bz_fds[i][0]].egen;
+            ok = bz_watch(l, 1, 0);
+            rq_ticks = 0;
+            ev_now_update(l);
+            ev_timer_init(&t, rq_tick_cb, 0.05, 0.); ev_timer_start(l, &t);
+            bz_plan(1ULL << 0);
+            began = ev_time();
+            ev_run(l, EVRUN_ONCE);
+            took = ev_time() - began;
+            ev_timer_stop(l, &t);
+        }
+        given = ur_busy_given; errors = rq_syserrs;
+        snprintf(name, sizeof name, "io_uring: a blocking pass whose own submission is refused EBUSY (%d refusal(s)) and whose queue held only completions that tell nothing is not cut short: it waits for its 50 ms timer (%.3f s, fired %d time(s)), no error (%d; QB-1284)",
+                 given, took, rq_ticks, errors);
+        OK(ok && given == 1 && errors == 0 && took >= 0.04 && rq_ticks == 1, name);
+    }
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
 
     /* once, under the reify: the fourth submission of the pass that arms 300 ready descriptors */
     l  = bz_loop();
@@ -3066,6 +3109,95 @@ static void getevents_refused_group(void *p) {
             free(fds);
         }
 
+    /* an errno of the call's own, one member of each list no other case holds, planted once: the error it was, and
+       the loop on its backend still */
+    {
+        static const struct { int kind, error; unsigned backend; const char *call, *said; } own[] = {
+#if EV_USE_EPOLL_PWAIT2
+            {LF_PWAIT2, EINVAL, EVBACKEND_EPOLL, "epoll_pwait2 fails EINVAL", "(libev) epoll_wait"},
+            {LF_PWAIT2, EFAULT, EVBACKEND_EPOLL, "epoll_pwait2 fails EFAULT", "(libev) epoll_wait"},
+#endif
+            {LF_ENTER, ENOMEM, EVBACKEND_IOURING, "io_uring_enter fails ENOMEM", "(libev) io_uring_enter (submit)"},
+            {LF_ENTER, EFAULT, EVBACKEND_IOURING, "io_uring_enter fails EFAULT", "(libev) io_uring_enter (submit)"},
+            {LF_RING_TFD, EFAULT, EVBACKEND_IOURING, "the arming of io_uring's timerfd fails EFAULT", "(libev) io_uring timerfd_settime"},
+#if EV_USE_LINUXAIO && !defined(ev_syscall)
+            {LF_AIO_SUBMIT, EFAULT, EVBACKEND_LINUXAIO, "linux aio's io_submit fails EFAULT", "(libev) linuxaio io_submit"},
+            {LF_AIO_GETEVENTS, EINVAL, EVBACKEND_LINUXAIO, "linux aio's io_getevents fails EINVAL", "(libev) linuxaio io_getevents"},
+#endif
+        };
+        for (s = 0; s < sizeof own / sizeof own[0]; ++s) {
+            struct ev_loop *l  = lf_loop(own[s].backend);
+            int const       ok = l && ev_backend(l) == own[s].backend && (own[s].kind != LF_PWAIT2 || host_gives_epoll_pwait2()) && bz_watch(l, 1, 0);
+            ev_timer        t;
+            if (!ok) {
+                SKIP(own[s].call, "no such loop, or no such call, here");
+                lf_end(l);
+                continue;
+            }
+            ++*expected;
+            lf_set(own[s].kind, own[s].error, 0, 1);
+            ev_now_update(l);
+            ev_timer_init(&t, rq_tick_cb, 0.005, 0.); ev_timer_start(l, &t);
+            ev_run(l, EVRUN_ONCE);
+            ev_timer_stop(l, &t);
+            snprintf(name, sizeof name, "%s once, an errno the call has: an error as it was (ev_syserr %d time(s), \"%s\", errno %d), the loop on its backend still (%u; QB-1284)",
+                     own[s].call, rq_syserrs, rq_syserr_last, bz_syserr_errno, ev_backend(l));
+            OK(rq_syserrs == 1 && !strcmp(rq_syserr_last, own[s].said) && bz_syserr_errno == own[s].error && ev_backend(l) == own[s].backend, name);
+            lf_end(l);
+        }
+    }
+    /* io_uring: the timerfd expires before the pass's deadline -- armed for an earlier pass's, 10 ms away, under a pass
+       that waits 60 ms -- and its arming again is refused: noted there, the pass ends, and the 60 ms timer fires under
+       the epoll loop the loop has become */
+    {
+        struct ev_loop *l = lf_loop(EVBACKEND_IOURING);
+        ev_timer        early, late;
+        ev_tstamp       began = 0., took = -1.;
+        int             ok    = l && bz_watch(l, 1, 1);
+        ++*expected;
+        if (ok) {
+            ev_now_update(l);
+            ev_timer_init(&early, rq_tick_cb, 0.01, 0.); ev_timer_start(l, &early);
+            ev_run(l, EVRUN_ONCE); /* the ready pipe ends it at once; the timerfd is armed for the 10 ms */
+            ev_timer_stop(l, &early);
+            ev_io_stop(l, &bz_w[0]);
+            rq_ticks = 0;
+            ev_now_update(l);
+            began = ev_time();
+            ev_timer_init(&late, rq_tick_cb, 0.06, 0.); ev_timer_start(l, &late);
+            lf_set(LF_RING_TFD, EPERM, 0, 0);
+            while (!rq_ticks && ev_time() - began < 2.)
+                ev_run(l, EVRUN_ONCE);
+            took = ev_time() - began;
+            ev_timer_stop(l, &late);
+        }
+        snprintf(name, sizeof name, "io_uring: the timerfd expires before the pass's deadline and its arming again is refused EPERM (%d refusal(s)): the loop goes on as an epoll loop (backend %u) and the 60 ms timer fires in its time (%.3f s, %d time(s)), no error (%d; QB-1284)",
+                 lf_given[LF_RING_TFD], l ? ev_backend(l) : 0, took, rq_ticks, rq_syserrs);
+        OK(ok && lf_given[LF_RING_TFD] == 1 && ev_backend(l) == EVBACKEND_EPOLL && rq_ticks == 1 && took >= 0.05 && rq_syserrs == 0, name);
+        lf_end(l);
+    }
+
+    /* epoll: an event of a descriptor out of range, first in a wait -- a foreign or corrupted one --, is passed over,
+       and the event after it in the same wait is told in that pass */
+    {
+        struct ev_loop *l  = lf_loop(EVBACKEND_EPOLL);
+        int const       ok = l && bz_watch(l, 1, 1);
+        int             first = -1, second = -1;
+        ++*expected;
+        if (ok) {
+            ev_run(l, EVRUN_NOWAIT);
+            first      = bz_hits[0];
+            ew_foreign = 1;
+            ev_run(l, EVRUN_NOWAIT);
+            second = bz_hits[0];
+        }
+        snprintf(name, sizeof name, "epoll: an event of a descriptor out of range comes first in a wait (given: %d): the ready descriptor after it is told in that same pass (%d time(s) before, %d after), no error (%d; QB-1284)",
+                 ok && !ew_foreign, first, second, rq_syserrs);
+        OK(ok && !ew_foreign && first == 1 && second == 2 && rq_syserrs == 0, name);
+        ew_foreign = 0;
+        lf_end(l);
+    }
+
     /* a refused call is met wherever the backend makes it: poll(2) on the ring at a blocking pass with nothing in the
        queue ended the process; the loop goes on as an epoll loop */
     for (a = 1; a < sizeof answers / sizeof answers[0]; ++a) {
@@ -3496,9 +3628,9 @@ int main(void) {
        spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty-one), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 106 on a host
-       with them all (99 in the build for size, whose linux aio calls pass through ev.c's asm block), 84 without linux
-       aio, 97 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 116 on a host
+       with them all (107 in the build for size, whose linux aio calls pass through ev.c's asm block), 92 without linux
+       aio, 107 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
        needs them), one fewer of each in a build without ev_embed. A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks

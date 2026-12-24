@@ -2723,6 +2723,22 @@ static void test_iouring_comes_up(void) {
     OK(l && ev_backend(l) == EVBACKEND_IOURING, name);
     if (l) ev_loop_destroy(l);
 }
+/* Whether the kernel has epoll_pwait2 at all: where it has not, a row that refuses it refuses nothing and says SKIP. */
+#ifdef SYS_epoll_pwait2
+# define RC_PWAIT2 SYS_epoll_pwait2
+#else
+# define RC_PWAIT2 (-1)
+#endif
+static int rc_kernel_gives_pwait2(void) {
+#ifdef SYS_epoll_pwait2
+    struct epoll_event e; struct timespec zero = {0, 0};
+    int const fd = epoll_create1(0), r = fd >= 0 ? (int) syscall(SYS_epoll_pwait2, fd, &e, 1, &zero, NULL, 0) : -1;
+    if (fd >= 0) close(fd);
+    return r >= 0;
+#else
+    return 0;
+#endif
+}
 static void test_refused_calls(void) {
 #ifdef SYS_timerfd_settime64
 # define RC_TIMERFD_SETTIME64 SYS_timerfd_settime64
@@ -2753,6 +2769,7 @@ static void test_refused_calls(void) {
             int r;
             snprintf(name, sizeof name, "%s refused %s by a seccomp filter: %s%s (QB-1284)", rows[i].call, errors[e].name, rows[i].then,
                      rows[i].expect ? ", its pipe told and its 20 ms timer fired through blocking passes" : "");
+            if (rows[i].nr == RC_PWAIT2 && !rc_kernel_gives_pwait2()) { SKIP(name, "the kernel has no epoll_pwait2: the row would refuse nothing"); continue; }
             if (control != 0) {
                 char why[160];
                 snprintf(why, sizeof why, "without a filter the same request does not get the backend that makes the call here (its process ended %d)", control);
@@ -2941,6 +2958,7 @@ static void test_refusals_do_not_spin(void) {
         }
         snprintf(name, sizeof name, "%s refused %s once the %s loop is up: the second of waiting that follows takes a few passes, no more than eight beyond the same loop's with no filter, and next to no processor time -- the refusal is not answered by trying again for ever (QB-1284)",
                  rows[c[k].row].call, c[k].ename, on);
+        if (rows[c[k].row].nr == RC_PWAIT2 && !rc_kernel_gives_pwait2()) { SKIP(name, "the kernel has no epoll_pwait2: the row would refuse nothing"); continue; }
         if (control_passes[k] < 0) { SKIP(name, "without a filter the same process does not get a loop that serves here"); continue; }
         if (!c[k].got) { OK(0, name); continue; }
         if (c[k].r.code == 10) { SKIP(name, "no seccomp filter can be put on a process here"); continue; }
@@ -2974,6 +2992,7 @@ static void test_late_refusals(void) {
             int r;
             snprintf(name, sizeof name, "%s refused %s by a seccomp filter put on once the loop is up: %s, six timers two milliseconds apart fire in order, its pipe is told and its 20 ms timer fires (QB-1284)",
                      rows[i].call, errors[e].name, rows[i].how);
+            if (rows[i].nr == RC_PWAIT2 && !rc_kernel_gives_pwait2()) { SKIP(name, "the kernel has no epoll_pwait2: the row would refuse nothing"); continue; }
             if (control != 0) {
                 char why[200];
                 snprintf(why, sizeof why, "without a filter the same process does not get, or does not keep, the backend that makes the call here (it ended %d)", control);

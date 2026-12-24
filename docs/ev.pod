@@ -1020,6 +1020,8 @@ when it shows the wall clock jumped - as the loop's own update does, so a
 periodic that fell due in between still fires on the pass. Call it right
 before the pass it is meant for: a supply that
 outlives its pass makes a later pass judge timers against an old time.
+C<ev_loop_new> and C<ev_default_loop> read the clock as they hand the loop
+over: the first sample of your own comes after that.
 Without a monotonic clock there is nothing to supply, and the call is a
 plain C<ev_now_update>.
 

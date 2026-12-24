@@ -109,9 +109,19 @@ static void lf_set(int kind, int error, int after, int once) {
     lf_seen[kind] = lf_given[kind] = 0;
 }
 static void lf_clear(void) { int k; for (k = 0; k < LF_KINDS; ++k) lf_errno[k] = 0; }
-static int  mk_ring_errno; /* what io_uring_setup answers while it is set */
-static int  qev_test_epoll_create1(int flags) { return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create1(flags); }
-static int  qev_test_epoll_create(int size) { return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create(size); }
+#include <time.h>
+/* the calls that make a backend's kernel state take 40 ms each while mk_slow is set, and io_uring_setup then answers
+   mk_ring_errno when that is set: a slow kernel, a slow refusal (Huly QB-1284) */
+static int  mk_slow, mk_slowed, mk_ring_errno;
+static void mk_wait(void) {
+    if (mk_slow) {
+        struct timespec ts = {0, 40 * 1000 * 1000};
+        ++mk_slowed;
+        nanosleep(&ts, 0);
+    }
+}
+static int  qev_test_epoll_create1(int flags) { mk_wait(); return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create1(flags); }
+static int  qev_test_epoll_create(int size) { mk_wait(); return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create(size); }
 #define epoll_create1 qev_test_epoll_create1
 #define epoll_create  qev_test_epoll_create
 #include <poll.h>
@@ -242,12 +252,17 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
         return -1;
 #endif
 #ifdef SYS_io_uring_setup
-    if (nr == SYS_io_uring_setup && mk_ring_errno) {
-        errno = mk_ring_errno;
-        return -1;
+    if (nr == SYS_io_uring_setup) {
+        mk_wait();
+        if (mk_ring_errno) {
+            errno = mk_ring_errno;
+            return -1;
+        }
     }
 #endif
 #ifdef SYS_io_setup
+    if (nr == SYS_io_setup)
+        mk_wait();
     if (nr == SYS_io_setup && lf_refuses(LF_AIO_SETUP))
         return -1;
 #endif
@@ -654,6 +669,68 @@ static struct ev_loop *loop_on(unsigned int backend) {
         l = 0;
     }
     return l;
+}
+
+/* ---- the clock of a loop whose backend was slow to make is fresh as the loop is handed back (Huly QB-1284) ----
+   The loop read the time and then made its backend: a 20 ms timer armed as ev_loop_new() returned fired as early as
+   the kernel had been slow -- 11.5 ms after the return on a Linux 5.10 that took its time over a ring. The calls that
+   make the kernel's side take 40 ms here, on each backend that has one, and a ring refused as slowly hands over to
+   epoll. test-loops slows every backend's allocations, through the public interface. The 20 ms are counted from the
+   first reading after the return: five tries, one whole is enough, and a clock left behind gives none. */
+static void mk_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) r; ++*(int *) w->data; }
+static void mk_row(const char *what, unsigned int asked, unsigned int expect, int ring_errno, int calls) {
+    ev_tstamp best = 0.;
+    int       tries, fired = 0, came_up = 1, slowed = 0;
+    char      name[320];
+    for (tries = 0; tries < 5 && best < 0.0195 && came_up; ++tries) {
+        struct ev_loop *l;
+        ev_timer        w;
+        ev_tstamp       made;
+        mk_slow = 1; mk_slowed = 0; mk_ring_errno = ring_errno;
+        l       = ev_loop_new(asked | EVFLAG_NOENV);
+        made    = get_clock(); /* the return */
+        mk_slow = 0; mk_ring_errno = 0;
+        slowed  = mk_slowed;
+        came_up = l && ev_backend(l) == expect;
+        if (came_up) {
+            fired = 0;
+            ev_timer_init(&w, mk_cb, 0.020, 0.); w.data = &fired; ev_timer_start(l, &w);
+            ev_run(l, 0);
+            made = get_clock() - made;
+            if (made > best) best = made;
+        }
+        if (l)
+            ev_loop_destroy(l);
+    }
+    snprintf(name, sizeof name, "%s: a 20 ms timer armed as ev_loop_new() returns fires no sooner, %d call(s) of 40 ms made meanwhile (%.1f ms after the return, the longest of %d tries; QB-1284)",
+             what, slowed, best * 1e3, tries);
+    OK(came_up && fired == 1 && slowed >= calls && best >= 0.0195, name);
+}
+static int host_gives_iouring(void);
+static int aio_offered(void);
+static void slow_backend_group(void *p) {
+    int *const expected = (int *) p;
+    if (ev_supported_backends() & EVBACKEND_EPOLL) {
+        *expected += 1;
+        mk_row("epoll, its set slow to make", EVBACKEND_EPOLL, EVBACKEND_EPOLL, 0, 1);
+    } else
+        SKIP("epoll, its set slow to make", "epoll is not compiled in");
+    if (host_gives_iouring()) {
+        *expected += 1;
+        mk_row("io_uring, its ring slow to make", EVBACKEND_IOURING, EVBACKEND_IOURING, 0, 1);
+    } else
+        SKIP("io_uring, its ring slow to make", "the kernel, or a filter, gives no ring here");
+#if EV_USE_IOURING && EV_USE_EPOLL && defined(SYS_io_uring_setup)
+    *expected += 1;
+    mk_row("a ring refused as slowly, then epoll", EVBACKEND_IOURING | EVBACKEND_EPOLL, EVBACKEND_EPOLL, ENOSYS, 2);
+#endif
+#if EV_USE_LINUXAIO && !defined(ev_syscall) /* the size build makes io_setup through ev.c's asm block: nothing to slow */
+    if (aio_offered()) {
+        *expected += 1;
+        mk_row("linux aio, its context and its epoll set slow to make", EVBACKEND_LINUXAIO, EVBACKEND_LINUXAIO, 0, 2);
+    } else
+        SKIP("linux aio, its context slow to make", "the kernel is older than 4.19, or refuses io_setup a loop's fifteen events");
+#endif
 }
 
 /* ---- the linux aio backend's own epoll fd is no fd a poll is for (Huly QB-1277) ----
@@ -3862,6 +3939,7 @@ int main(void) {
     }
 
     on_own_thread(auto_loop_groups, &expected, "the timerfd and inotify groups");
+    on_own_thread(slow_backend_group, &expected, "the clock of a loop whose backend was slow to make");
     on_own_thread(refused_calls_group, &expected, "the calls a loop asks once before it counts on them");
     on_own_thread(spinning_loop_group, &expected, "a spinning io_uring loop and the work that waits on it");
     on_own_thread(refused_submission_group, &expected, "io_uring submissions refused while completions that overflowed wait");
@@ -4167,8 +4245,9 @@ int main(void) {
        queued under (three, where the calls pass through libc; the EBADF one skipped where assertions are compiled in),
        then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the fallback
        served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain rests on
-       (three) -- epoll's watcher started while the wait runs (one), epoll's restart (two) and the default loop made
-       again after each way one ends (twelve; eleven in the build for size): 138 on a host with them all, 125 there, whose linux aio calls pass through ev.c's asm block (the wrappers
+       (three) -- epoll's watcher started while the wait runs (one), epoll's restart (two), the clock of a loop slow to
+       make (four; three in the build for size) and the default loop made again after each way one ends (twelve; eleven
+       there): 142 on a host with them all, 128 in the build for size, whose linux aio calls pass through ev.c's asm block (the wrappers
        are compiled wherever linux aio, io_uring or the clock syscall needs them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks

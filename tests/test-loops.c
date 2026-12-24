@@ -1529,6 +1529,92 @@ static void test_default_loop_lives(void) {
 #endif
 }
 
+/* ---- a loop's clock is fresh as the loop is handed back (Huly QB-1284) ----
+ * A timer armed just after ev_loop_new() returns never fires before its delay, counted from that return. The loop read
+ * the time, then made its backend: a kernel that took 42 ms to make a ring gave back a loop 42 ms behind, and a 20 ms
+ * timer armed there fired at once. ev_default_loop() starts its child watcher after its backend, and is held to the
+ * same. The making is slowed here by hand, on every backend: each allocation a loop makes once its own block is there
+ * takes 25 ms, through the library's own hook (left in place, a pass-through to realloc and free). Making a poll or a
+ * select loop allocates nothing more: ev_loop_new() has nothing to slow there, ev_default_loop() its child watcher's
+ * pipe. The timer's 20 ms are counted from the first reading after the return, so a thread taken off its CPU between
+ * the loop's reading and that one counts against it: five tries, one whole is enough -- a clock left behind by 25 ms
+ * or more gives none. */
+static int   fc_on, fc_seen, fc_slowed, fc_fired;
+static void *fc_alloc(void *ptr, long size) {
+    if (size > 0) {
+        if (fc_on && ++fc_seen > (fc_on == 1)) { /* ev_loop_new()'s first is the loop's own block */
+            ++fc_slowed;
+            msleep(25);
+        }
+        return realloc(ptr, (size_t) size);
+    }
+    if (size == 0)
+        free(ptr);
+    return 0;
+}
+static void fc_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) w; (void) r; ++fc_fired; }
+static struct ev_loop *fc_make(unsigned int flag, int is_default) {
+    struct ev_loop *l;
+    fc_seen = fc_slowed = 0;
+    fc_on   = is_default ? 2 : 1;
+    l       = is_default ? ev_default_loop(flag | EVFLAG_NOENV) : ev_loop_new(flag | EVFLAG_NOENV);
+    fc_on   = 0;
+    return l;
+}
+static void fresh_clock_on(unsigned int flag, const char *backend, int is_default) {
+    const char *how  = is_default ? "ev_default_loop()" : "ev_loop_new()";
+    ev_tstamp   best = 0., least_made = 1e9;
+    int         tries, fired = 1, slowed = 0;
+    char        name[320];
+    for (tries = 0; tries < 5 && best < 0.0195; ++tries) {
+        ev_tstamp const t = ev_clock_now();
+        struct ev_loop *l = fc_make(flag, is_default);
+        ev_tstamp const made = ev_clock_now(); /* the return */
+        ev_timer        w;
+        ev_tstamp       took;
+        if (!l) {
+            snprintf(name, sizeof name, "%s: a timer armed as %s returns", backend, how);
+            SKIP(name, "no loop on this backend here");
+            return;
+        }
+        slowed   = fc_slowed;
+        fc_fired = 0;
+        ev_timer_init(&w, fc_cb, 0.020, 0.); ev_timer_start(l, &w);
+        ev_run(l, 0);
+        took = ev_clock_now() - made;
+        fired &= fc_fired == 1;
+        if (took > best) best = took;
+        if (made - t < least_made) least_made = made - t;
+        ev_loop_destroy(l);
+    }
+    snprintf(name, sizeof name, "%s: a 20 ms timer armed as %s returns fires no sooner, however long the making took (%d allocation(s) of 25 ms, %.1f ms: fired %.1f ms after the return, the longest of %d tries; QB-1284)",
+             backend, how, slowed, least_made * 1e3, best * 1e3, tries);
+    OK(fired && best >= 0.0195 && (!slowed || least_made > 0.022), name);
+}
+static void test_fresh_clock(void) {
+    static const struct { unsigned int flag; const char *name; } all[] = {
+        {EVBACKEND_SELECT, "select"}, {EVBACKEND_POLL, "poll"}, {EVBACKEND_EPOLL, "epoll"}, {EVBACKEND_KQUEUE, "kqueue"},
+        {EVBACKEND_PORT, "event ports"}, {EVBACKEND_LINUXAIO, "linux aio"}, {EVBACKEND_IOURING, "io_uring"},
+    };
+    struct ev_loop *d;
+    size_t          i;
+    ev_set_allocator(fc_alloc);
+    for (i = 0; i < sizeof all / sizeof *all; ++i)
+        if (ev_supported_backends() & all[i].flag) {
+            fresh_clock_on(all[i].flag, all[i].name, 0);
+            fresh_clock_on(all[i].flag, all[i].name, 1);
+        }
+    /* and only a loop being made: asked again, the default loop keeps its time, as ev_now() promises */
+    d = ev_default_loop(EVFLAG_NOENV);
+    if (d) {
+        ev_tstamp const was = ev_now(d);
+        msleep(5);
+        OK(ev_default_loop(EVFLAG_NOENV) == d && ev_now(d) == was, "ev_default_loop() asked again returns the loop with its time where it was (QB-1284)");
+        ev_loop_destroy(d);
+    } else
+        SKIP("ev_default_loop() asked again", "no default loop here");
+}
+
 /* ---- a thousand timers all fire ---- */
 static int  many_fired;
 static void many_cb(struct ev_loop *l, ev_timer *w, int r) {
@@ -3328,8 +3414,10 @@ int main(void) {
     test_default_loop_recreated();
 #ifdef __linux__
     on_own_thread_case(test_default_loop_lives, "the default loop made three times");
+    on_own_thread_case(test_fresh_clock, "the clock of a loop just made"); /* io_uring loops among them */
 #else
     test_default_loop_lives();
+    test_fresh_clock();
 #endif
     test_many_timers();
     test_async_from_thread();

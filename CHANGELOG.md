@@ -251,6 +251,12 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   as in v5.2.0. Cases: `test-loops` makes, uses and destroys the default loop three times on every backend, and
   `test-linux-internals` ends the first by each road it has -- the ring or the aio context refused in a pass, no ring
   given again after a fork -- and once fills the structure with 0xa5 between the two.
+- **A timer armed just after `ev_loop_new` or `ev_default_loop` made a loop never fires before its delay (qb Huly
+  QB-1284).** The loop read the time and then made its backend, so its clock was behind by what the kernel took over
+  that -- up to 42 ms for a ring on a Linux 5.10, where a 20 ms timer fired at once --, in v5.2.0 too; it reads it again
+  as it is handed over, before a program that supplies the clock itself (`ev_now_set`) can have supplied one. One
+  reading of the clock for each loop made, nothing in a pass. Cases: `test-loops` slows the making of a loop on every
+  backend, `test-linux-internals` the calls that make an epoll set, a ring and an aio context.
 - **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
   stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
   that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no

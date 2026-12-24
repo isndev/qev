@@ -1608,14 +1608,11 @@ static int aq_reuse(int *pair) {
     pair[1] = fresh[1];
     return 1;
 }
-static int linuxaio_queue_unpolled(double *took) {
-    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
-    int             quiet[2], a[2], b[2], queued, i;
-    ev_io           q, wa, wb;
-    (void) took;
-    if (!l || pipe(quiet) != 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, a) != 0
-        || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, b) != 0)
-        return -1; /* the process ends: nothing to give back */
+static int queue_unpolled_on(struct ev_loop *l) {
+    static ev_io q, wa, wb; /* active as the loop is destroyed, which takes them out */
+    int          quiet[2], a[2], b[2], queued, i;
+    if (pipe(quiet) != 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, a) != 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, b) != 0)
+        return -1; /* the process ends, and its descriptors with it */
     ev_io_init(&q, lb_io_cb, quiet[0], EV_READ); ev_io_start(l, &q);
     ev_run(l, EVRUN_NOWAIT);
     ev_io_init(&wa, aq_cb, a[0], EV_READ); ev_io_start(l, &wa);
@@ -1681,6 +1678,14 @@ static int linuxaio_queue_unpolled(double *took) {
         return 5;
     return queued == 2 ? 1 : 3;
 }
+static int linuxaio_queue_unpolled(double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    int const       r = l ? queue_unpolled_on(l) : -1;
+    (void) took;
+    if (l)
+        ev_loop_destroy(l); /* the process leaves by exit(): a leak checker would name the loop */
+    return r;
+}
 
 #ifndef ev_syscall
 /* The key a request is queued under is its place there, and io_cancel takes a request whose key is the kernel's 0
@@ -1708,13 +1713,11 @@ static int ak_hold(struct ev_loop *l) {
             return 0;
     return keyed == l->linuxaio_submitcnt;
 }
-static int linuxaio_queue_keys(double *took) {
-    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
-    int             quiet[2], p[3][2], i;
-    ev_io           q, w[3];
-    (void) took;
-    if (!l || pipe(quiet) != 0 || pipe(p[0]) != 0 || pipe(p[1]) != 0 || pipe(p[2]) != 0)
-        return -1; /* the process ends: nothing to give back */
+static int queue_keys_on(struct ev_loop *l) {
+    static ev_io q, w[3]; /* active as the loop is destroyed, which takes them out */
+    int          quiet[2], p[3][2], i;
+    if (pipe(quiet) != 0 || pipe(p[0]) != 0 || pipe(p[1]) != 0 || pipe(p[2]) != 0)
+        return -1; /* the process ends, and its descriptors with it */
     ev_io_init(&q, lb_io_cb, quiet[0], EV_READ); ev_io_start(l, &q);
     ev_run(l, EVRUN_NOWAIT);
     for (i = 0; i < 3; ++i) {
@@ -1763,6 +1766,14 @@ static int linuxaio_queue_keys(double *took) {
     }
     ev_run(l, EVRUN_NOWAIT);
     return !ak_hold(l) ? 4 : ak_told[0] == 1 && ak_told[1] == 1 && ak_told[2] == 1 ? 1 : 6;
+}
+static int linuxaio_queue_keys(double *took) {
+    struct ev_loop *l = loop_on(EVBACKEND_LINUXAIO);
+    int const       r = l ? queue_keys_on(l) : -1;
+    (void) took;
+    if (l)
+        ev_loop_destroy(l);
+    return r;
 }
 #endif
 #endif

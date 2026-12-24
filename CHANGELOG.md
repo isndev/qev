@@ -29,12 +29,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   its completions told and does not tell the deadline timerfd's apart: only a blocking pass reads those (see the
   blocking-pass entries under Fixed), and its drain is a copy of its own. Instructions per `ev_run (loop,
   EVRUN_NOWAIT)`, v5.2.0 then now, counted with callgrind on x86-64: over a quiet descriptor 293 then 261 with g++ 14
-  and 309 then 282 with clang 19; over one ready descriptor 572 then 570, and 603 then 583; over eight 2154 then 2152,
-  and 2150 then 2123. The blocking pass keeps the code it had.
+  and 309 then 282 with clang 19; over one ready descriptor 572 then 570, and 603 then 578; over eight 2154 then 2152,
+  and 2150 then 2083. The blocking pass keeps the code it had.
   Cases: `test-loops` holds a non-blocking and a blocking pass over 300 ready descriptors, more than the completion
   queue holds -- every one told again and again, no blocking pass waiting --, and `test-linux-internals` a non-blocking
   pass that begins with `IORING_SQ_TASKRUN` up, a pipe another thread made readable: it enters the kernel once and
   tells the pipe before it returns, where passes over a quiet pipe never enter.
+
+- **epoll: a pointer walks the events a wait gave (qb Huly QB-1284).** The events were read by index from the loop's
+  own array: clang 19 read the array's address again and scaled the index at every event, and a pass over eight ready
+  descriptors cost it 1143 instructions where v5.2.0's cost 1138. The address is read once and a pointer walks the
+  events, entered only when the wait gave some. Instructions per `ev_run (loop, EVRUN_NOWAIT)`, v5.2.0 then now, over
+  a quiet descriptor, one ready, eight ready, one timer due and eight due, counted with callgrind on x86-64: clang 19,
+  332 then 328, 438 then 434, 1138 then 1113, 446 then 442, 1583 then 1579; g++ 14, 318 then 316, 431 then 426, 1166
+  then 1140, 437 then 435, 1638 then 1636. With g++ a pass with no event costs two instructions more than the indexed
+  walk did -- it keeps the wait's timeout on the stack across the pass -- and a pass over eight ready six fewer.
 
 - **Updating the events watched on a descriptor takes a shorter path (Huly QB-1284).** When there is room in
   the change list, the loop appends the descriptor directly. Only a full list takes the separate allocation path.

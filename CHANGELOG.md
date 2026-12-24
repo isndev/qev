@@ -240,6 +240,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   `iouring_fork` takes the reference back before it stops the watcher. Case: `test-loops`, a child's run over one 50 ms
   timer after `ev_loop_fork`.
 
+- **The default loop made again after `ev_loop_destroy` is a new loop (qb Huly QB-1284).** Its structure is static, and
+  only a part of it was set again. On io_uring and linux aio the next loop counted one active watcher too few: its first
+  `ev_run` returned at once, the timers unfired. With `QB_EV_USE_TIMERFD` it made no realtime timerfd, so that a
+  periodic was told late after the wall clock was set, and `ev_loop_fork` stopped the timerfd's watcher by the old
+  loop's descriptor, reading past the new loop's arrays. Everywhere, a fork the old loop had still to be told of was
+  told to the new one's fork watchers, `EVFLAG_FORKCHECK`'s question was asked at every pass of a loop made without the
+  flag, and `ev_iteration` went on from the old count. In v5.2.0 too. The loop starts from zeroes now, as one of
+  `ev_loop_new` does, but for the user data and the release and acquire callbacks, which stay until they are set again,
+  as in v5.2.0. Cases: `test-loops` makes, uses and destroys the default loop three times on every backend, and
+  `test-linux-internals` ends the first by each road it has -- the ring or the aio context refused in a pass, no ring
+  given again after a fork -- and once fills the structure with 0xa5 between the two.
 - **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
   stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
   that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no

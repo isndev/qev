@@ -891,7 +891,9 @@ C<ev_default_loop>, in which case it is not thread-safe.
 Note that it is not advisable to call this function on the default loop
 except in the rare occasion where you really need to free its resources.
 If you need dynamically allocated loops it is better to use C<ev_loop_new>
-and C<ev_loop_destroy>.
+and C<ev_loop_destroy>. qev: the default loop made again after that keeps
+its user data (C<ev_set_userdata>) and its release/acquire callbacks
+(C<ev_set_loop_release_cb>) until they are set again, and nothing else.
 
 =item ev_loop_fork (loop)
 

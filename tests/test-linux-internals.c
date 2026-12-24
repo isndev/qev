@@ -35,7 +35,8 @@
  * before it counts on them are renamed to wrappers that refuse on demand (Huly QB-1284): epoll_pwait2 refused at the
  * loop's question leaves the loop on epoll_wait whatever the errno, and failing later, once it worked, is an error
  * still; the realtime timerfd whose arming is refused is no timerfd; a ring whose kernel does not keep what
- * overflows its completion queue is no backend.
+ * overflows its completion queue is no backend. The default loop's second life is held on each road its first can end by
+ * (Huly QB-1284).
  *
  * Registered by CMake only on Linux with <sys/timerfd.h>.
  */
@@ -108,6 +109,7 @@ static void lf_set(int kind, int error, int after, int once) {
     lf_seen[kind] = lf_given[kind] = 0;
 }
 static void lf_clear(void) { int k; for (k = 0; k < LF_KINDS; ++k) lf_errno[k] = 0; }
+static int  mk_ring_errno; /* what io_uring_setup answers while it is set */
 static int  qev_test_epoll_create1(int flags) { return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create1(flags); }
 static int  qev_test_epoll_create(int size) { return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create(size); }
 #define epoll_create1 qev_test_epoll_create1
@@ -238,6 +240,12 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
         return -1;
     if (nr == SYS_io_uring_enter && (d & 1) && lf_refuses(LF_GETEVENTS)) /* the form that asks for the backlog, alone */
         return -1;
+#endif
+#ifdef SYS_io_uring_setup
+    if (nr == SYS_io_uring_setup && mk_ring_errno) {
+        errno = mk_ring_errno;
+        return -1;
+    }
 #endif
 #ifdef SYS_io_setup
     if (nr == SYS_io_setup && lf_refuses(LF_AIO_SETUP))
@@ -2776,6 +2784,21 @@ static void lr_trigger_cb(struct ev_loop *l, ev_io *w, int r) {
     ev_io_init(&lr.new_w, lr_new_cb, lr.sv[0], EV_READ);
     ev_io_start(l, &lr.new_w);
 }
+#if EV_USE_LINUXAIO && !defined(ev_syscall)
+/* passes over a 2 ms timer until the refusal was met: io_getevents is made only by a blocking pass that finds nothing in
+   the ring, and a host that takes its time runs six timers in one pass or two -- waited for, not assumed */
+static void lf_pass_until_refused(struct ev_loop *l, int kind) {
+    int i;
+    for (i = 0; i < 50 && !lf_given[kind]; ++i) {
+        ev_timer t;
+        lf_after[kind] = 0;
+        ev_now_update(l);
+        ev_timer_init(&t, rq_tick_cb, 0.002, 0.); ev_timer_start(l, &t);
+        ev_run(l, EVRUN_ONCE);
+        ev_timer_stop(l, &t);
+    }
+}
+#endif
 static void late_refusal_group(void *p) {
     int *const      expected = (int *) p;
     struct ev_loop *l;
@@ -3190,6 +3213,8 @@ static void late_refusal_group(void *p) {
                    first of the three writes below is let through, the second refused */
                 lf_set(kind, lf_filters[f].error, f ? 2 : 1, 0);
                 in_order = lf_timers_in_order(l);
+                if (f) /* before the pipe is written: once it is readable, every pass finds its event in the ring */
+                    lf_pass_until_refused(l, kind);
                 took     = lf_told_within(l, 0);
                 for (i = 0; i < 2; ++i) {
                     ev_tstamp const more = lf_told_within(l, 0);
@@ -3198,16 +3223,7 @@ static void late_refusal_group(void *p) {
                     else if (more > took)
                         took = more;
                 }
-                /* io_getevents is made only by a blocking pass that finds nothing in the ring: waited for, not
-                   assumed -- passes over a 2 ms timer until the refusal was met */
-                for (i = 0; i < 50 && !lf_given[kind]; ++i) {
-                    ev_timer t;
-                    lf_after[kind] = 0;
-                    ev_now_update(l);
-                    ev_timer_init(&t, rq_tick_cb, 0.002, 0.); ev_timer_start(l, &t);
-                    ev_run(l, EVRUN_ONCE);
-                    ev_timer_stop(l, &t);
-                }
+                lf_pass_until_refused(l, kind);
                 after = l->activecnt;
             }
             snprintf(name, sizeof name, "linux aio's %s refused %s after %s: the loop goes on as an epoll loop (backend %u), its count of active watchers kept (%d, %d); six timers two milliseconds apart fire in order (%d), a pipe written three times is told each time (the slowest in %.3f s, the quiet ones %d time(s)), refused %d time(s), no error (%d; QB-1284)",
@@ -3659,6 +3675,158 @@ static void auto_loop_groups(void *p) {
     }
 }
 
+/* ---- the default loop's second life, whatever its first left (Huly QB-1284) ----
+   The default loop's structure is static, and only loop_init's own list of fields was set again when it was made
+   anew. test-loops holds three lives to one another through the public interface; the roads it cannot take are here,
+   each in a process of its own: the structure filled with 0xa5 between the two, so that a field no list names cannot
+   be left -- one read as it was left ends the process --; a first life whose backend's own watcher was gone before the
+   destroy, the ring or the aio context refused in a pass, or no ring given again after a fork; and the realtime
+   timerfd, whose watcher still read as started, so that the second life made none -- a wall clock set then was told
+   after the whole wait -- and ev_loop_fork() stopped it by the first life's descriptor, out of the new loop's
+   arrays. */
+enum { SL_PLAIN, SL_FILLED, SL_RING_LOST, SL_NO_RING_AFTER_FORK, SL_AIO_LOST, SL_TIMERFD };
+static unsigned int sl_flag;
+static int          sl_road, sl_released, sl_acquired;
+static void sl_io_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) r; ++*(int *) w->data; }
+static void sl_timer_cb(struct ev_loop *l, ev_timer *w, int r) { (void) l; (void) r; ++*(int *) w->data; }
+static void sl_periodic_cb(struct ev_loop *l, ev_periodic *w, int r) { (void) l; (void) r; ++*(int *) w->data; }
+static void sl_release_cb(struct ev_loop *l) EV_NOEXCEPT { sl_released += ev_userdata(l) == &sl_released; }
+static void sl_acquire_cb(struct ev_loop *l) EV_NOEXCEPT { sl_acquired += ev_userdata(l) == &sl_released; }
+/* 0: the second life is a loop just made; else what is not, in this order */
+enum { SL_OK, SL_NO_LOOP, SL_ROAD_NOT_TAKEN, SL_COUNTS, SL_LEFT, SL_NOT_KEPT, SL_NO_TIMERFD, SL_TIMER, SL_NOT_CALLED, SL_UNTOLD, SL_WHY };
+static const char *const sl_why[SL_WHY] = {
+    "", "a loop does not come up on this backend", "the first life did not take its road", "its counts are not 0 as it is made",
+    "the first life's fork, pid, clock or interval is in it", "the user data or a callback the program set is gone",
+    "it makes no realtime timerfd", "its run ends before its 20 ms timer, or untold",
+    "the wait calls not the release and acquire callbacks kept, with the user data kept", "a pipe is not told after ev_loop_fork()"};
+static int sl_second_life(double *took) {
+    struct ev_loop *d = ev_default_loop(sl_flag | EVFLAG_NOENV | EVFLAG_FORKCHECK);
+    ev_io           w;
+    ev_timer        t;
+    ev_periodic     p;
+    int             fds[2], hits = 0, fired = 0, i, r = SL_OK;
+    if (!d || ev_backend(d) != sl_flag || pipe(fds) != 0)
+        return SL_NO_LOOP;
+    ev_io_init(&w, sl_io_cb, fds[0], EV_READ); w.data = &hits;
+    ev_timer_init(&t, sl_timer_cb, 0.020, 0.); t.data = &fired;
+    ev_periodic_init(&p, sl_periodic_cb, 0., 3600., 0); p.data = &fired;
+    /* the first life */
+    ev_run(d, EVRUN_NOWAIT);
+    if (sl_road == SL_RING_LOST)
+        lf_set(LF_ENTER, EPERM, 0, 0);
+    if (sl_road == SL_AIO_LOST)
+        lf_set(LF_AIO_SUBMIT, EPERM, 0, 0);
+    if (sl_road == SL_NO_RING_AFTER_FORK) {
+        mk_ring_errno = EPERM;
+        ev_loop_fork(d);
+    }
+    if (sl_road == SL_TIMERFD)
+        ev_periodic_start(d, &p);
+    ev_io_start(d, &w);
+    for (i = 0; i < 4; ++i)
+        ev_run(d, EVRUN_NOWAIT);
+    lf_clear();
+    mk_ring_errno = 0;
+    if ((sl_road == SL_RING_LOST || sl_road == SL_NO_RING_AFTER_FORK || sl_road == SL_AIO_LOST) && ev_backend(d) != EVBACKEND_EPOLL)
+        return SL_ROAD_NOT_TAKEN;
+    if (sl_road == SL_TIMERFD && (d->timerfd < 0 || !ev_is_active(&d->timerfd_w)))
+        return SL_ROAD_NOT_TAKEN;
+    ev_io_stop(d, &w);
+    ev_periodic_stop(d, &p);
+    ev_set_userdata(d, &sl_released);
+    ev_set_loop_release_cb(d, sl_release_cb, sl_acquire_cb);
+    ev_set_io_collect_interval(d, 1e-4);
+    ev_loop_fork(d);
+    ev_loop_destroy(d);
+    if (sl_road == SL_FILLED) { /* all but the three the program set */
+        memset(&default_loop_struct, 0xa5, sizeof default_loop_struct);
+        default_loop_struct.userdata   = &sl_released;
+        default_loop_struct.release_cb = sl_release_cb;
+        default_loop_struct.acquire_cb = sl_acquire_cb;
+    }
+    sl_released = sl_acquired = 0;
+    /* the second */
+    d = ev_default_loop(sl_flag | EVFLAG_NOENV);
+    if (!d || ev_backend(d) != sl_flag)
+        return SL_NO_LOOP;
+    if (d->activecnt != 0 || d->iocnt != 0 || d->loop_count != 0)
+        r = SL_COUNTS;
+    else if (d->postfork || d->curpid || d->io_blocktime != 0. || d->now_set || d->iofed)
+        r = SL_LEFT;
+    else if (ev_userdata(d) != &sl_released || d->release_cb != sl_release_cb || d->acquire_cb != sl_acquire_cb)
+        r = SL_NOT_KEPT;
+    if (sl_road == SL_TIMERFD) {
+        ev_periodic_start(d, &p);
+        if (!r && (d->timerfd < 0 || !ev_is_active(&d->timerfd_w) || d->timerfd_w.fd != d->timerfd))
+            r = SL_NO_TIMERFD;
+    }
+    fired = 0;
+    ev_now_update(d);
+    ev_timer_start(d, &t);
+    *took = get_clock();
+    for (i = 0; i < 2 && !fired; ++i) /* a periodic keeps the run going: one pass at a time */
+        ev_run(d, EVRUN_ONCE);
+    *took = get_clock() - *took;
+    if (!r && (fired != 1 || *took < 0.0195))
+        r = SL_TIMER;
+    if (!r && (sl_released < 1 || sl_released != sl_acquired))
+        r = SL_NOT_CALLED;
+    ev_loop_fork(d);
+    ev_io_start(d, &w);
+    ev_run(d, EVRUN_NOWAIT);
+    hits = write(fds[1], "x", 1) == 1 ? 0 : -99;
+    for (i = 0; i < 200 && hits < 1; ++i) {
+        ev_run(d, EVRUN_NOWAIT);
+        poll(0, 0, hits < 1 ? 1 : 0);
+    }
+    if (!r && hits < 1)
+        r = SL_UNTOLD;
+    return r;
+}
+static void sl_row(int *expected, const char *what, unsigned int flag, int road) {
+    double took = 0.;
+    int    r;
+    char   name[320], ending[64];
+    sl_flag = flag;
+    sl_road = road;
+    r       = run_isolated(sl_second_life, &took);
+    *expected += 1;
+    snprintf(name, sizeof name, "the default loop made again after %s is a loop just made: no count left, a 20 ms timer waited for (%.1f ms) under the release and acquire callbacks and the user data the program set once, a pipe told after ev_loop_fork()%s%s (QB-1284)",
+             what, took * 1e3, r ? ": " : "", r == 0 ? "" : r == -6 ? "its process ended without a verdict" : r == -8 ? isolated_ending(ending, sizeof ending) : r < 0 ? "no process of its own" : sl_why[r]);
+    OK(r == SL_OK, name);
+}
+static void second_life_group(void *p) {
+    int *const expected = (int *) p;
+    int const  uring = host_gives_iouring(), aio = aio_offered();
+    if (ev_supported_backends() & EVBACKEND_SELECT) sl_row(expected, "a select loop, its structure filled with 0xa5", EVBACKEND_SELECT, SL_FILLED);
+    if (ev_supported_backends() & EVBACKEND_POLL) sl_row(expected, "a poll loop, its structure filled with 0xa5", EVBACKEND_POLL, SL_FILLED);
+    if (ev_supported_backends() & EVBACKEND_EPOLL) {
+        sl_row(expected, "an epoll loop", EVBACKEND_EPOLL, SL_PLAIN);
+        sl_row(expected, "an epoll loop, its structure filled with 0xa5", EVBACKEND_EPOLL, SL_FILLED);
+        sl_row(expected, "an epoll loop with a realtime timerfd", EVBACKEND_EPOLL, SL_TIMERFD);
+    } else
+        SKIP("the default loop made again after an epoll loop", "epoll is not compiled in");
+    if (uring) {
+        sl_row(expected, "an io_uring loop", EVBACKEND_IOURING, SL_PLAIN);
+        sl_row(expected, "an io_uring loop, its structure filled with 0xa5", EVBACKEND_IOURING, SL_FILLED);
+        sl_row(expected, "an io_uring loop whose ring was refused in a pass", EVBACKEND_IOURING, SL_RING_LOST);
+        sl_row(expected, "an io_uring loop given no ring again after a fork", EVBACKEND_IOURING, SL_NO_RING_AFTER_FORK);
+    } else
+        SKIP("the default loop made again after an io_uring loop", "the kernel, or a filter, gives no ring here");
+#if EV_USE_LINUXAIO
+    if (aio) {
+        sl_row(expected, "a linux aio loop", EVBACKEND_LINUXAIO, SL_PLAIN);
+        sl_row(expected, "a linux aio loop, its structure filled with 0xa5", EVBACKEND_LINUXAIO, SL_FILLED);
+#ifndef ev_syscall /* the size build makes io_submit through ev.c's asm block: nothing to refuse */
+        sl_row(expected, "a linux aio loop whose io_submit was refused in a pass", EVBACKEND_LINUXAIO, SL_AIO_LOST);
+#endif
+    } else
+        SKIP("the default loop made again after a linux aio loop", "the kernel is older than 4.19, or refuses io_setup a loop's fifteen events");
+#else
+    (void) aio;
+#endif
+}
+
 int main(void) {
     int r, expected, aio_ok;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -3699,6 +3867,7 @@ int main(void) {
     on_own_thread(refused_submission_group, &expected, "io_uring submissions refused while completions that overflowed wait");
     on_own_thread(late_refusal_group, &expected, "calls refused once the loop is up");
     on_own_thread(getevents_refused_group, &expected, "io_uring's entry for the backlog refused");
+    on_own_thread(second_life_group, &expected, "the default loop's second life");
 
     {
         unsigned count = 9;
@@ -3998,9 +4167,9 @@ int main(void) {
        queued under (three, where the calls pass through libc; the EBADF one skipped where assertions are compiled in),
        then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the fallback
        served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain rests on
-       (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 126 on a host with them
-       all, 114 in the build for size, whose linux aio calls pass through ev.c's asm block (the wrappers are compiled
-       wherever linux aio, io_uring or the clock syscall needs them). A group skips only where the
+       (three) -- epoll's watcher started while the wait runs (one), epoll's restart (two) and the default loop made
+       again after each way one ends (twelve; eleven in the build for size): 138 on a host with them all, 125 there, whose linux aio calls pass through ev.c's asm block (the wrappers
+       are compiled wherever linux aio, io_uring or the clock syscall needs them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks
        that the host can give, inotify's files under /tmp, epoll compiled in, epoll_pwait2 and a ring that keeps its

@@ -1367,6 +1367,168 @@ static void test_default_loop_recreated(void) {
     if (d) ev_loop_destroy(d);
 }
 
+/* ---- the default loop, made again, is told nothing of the loop before (Huly QB-1284) ----
+ * Its structure is static, and what a destroyed loop had left in it was the next one's: on io_uring and linux aio a
+ * count of active watchers one short, so that its first run ended at once with the timer unfired; everywhere a fork
+ * watcher told of a fork the old loop was still to be told of, and the count of iterations. What the program set
+ * itself is kept, as upstream keeps it: the user data, and the release and acquire callbacks, called with it. Three
+ * lives on every backend, the second leaving its watchers started: the third is held to what the first is. */
+enum { DL_TIMER, DL_IO, DL_PERIODIC, DL_SIGNAL, DL_ASYNC, DL_FORK, DL_KINDS };
+static int dl_hits[DL_KINDS], dl_released, dl_acquired, dl_data;
+#define DL_CB(name, type, kind) static void name(struct ev_loop *l, type *w, int r) { (void) l; (void) w; (void) r; ++dl_hits[kind]; }
+DL_CB(dl_timer_cb, ev_timer, DL_TIMER)
+#ifndef _WIN32
+DL_CB(dl_io_cb, ev_io, DL_IO)
+#endif
+#if EV_PERIODIC_ENABLE
+DL_CB(dl_periodic_cb, ev_periodic, DL_PERIODIC)
+#endif
+#if EV_SIGNAL_ENABLE && !defined(_WIN32)
+DL_CB(dl_signal_cb, ev_signal, DL_SIGNAL)
+#endif
+#if EV_ASYNC_ENABLE
+DL_CB(dl_async_cb, ev_async, DL_ASYNC)
+#endif
+#if EV_FORK_ENABLE
+DL_CB(dl_fork_cb, ev_fork, DL_FORK)
+#endif
+static void dl_release(struct ev_loop *l) EV_NOEXCEPT { dl_released += ev_userdata(l) == &dl_data; }
+static void dl_acquire(struct ev_loop *l) EV_NOEXCEPT { dl_acquired += ev_userdata(l) == &dl_data; }
+struct dl_life { /* a life's own watchers: one left started must outlive its loop */
+    ev_timer t, soon;
+#ifndef _WIN32
+    ev_io io;
+#endif
+#if EV_PERIODIC_ENABLE
+    ev_periodic p;
+#endif
+#if EV_SIGNAL_ENABLE && !defined(_WIN32)
+    ev_signal s;
+#endif
+#if EV_ASYNC_ENABLE
+    ev_async a;
+#endif
+#if EV_FORK_ENABLE
+    ev_fork f;
+#endif
+};
+/* one life: 0 when nothing of another shows and every watcher is told, else what is wrong, in words */
+static const char *dl_live(struct dl_life *w, unsigned int flag, int rd, int nth) {
+    struct ev_loop *d = ev_default_loop(flag | EVFLAG_NOENV);
+    const char     *bad = 0;
+    ev_tstamp       took;
+    int             i, all = 0;
+    if (!d || ev_backend(d) != flag) {
+        if (d) ev_loop_destroy(d);
+        return "no loop on this backend here";
+    }
+    memset(dl_hits, 0, sizeof dl_hits);
+    dl_released = dl_acquired = 0;
+    if (*ev_active_count_addr(d) != 0 || ev_io_count(d) != 0) bad = "a count of active watchers that is not 0 as it is made";
+    else if (ev_iteration(d) != 0) bad = "iterations it did not run";
+    else if (ev_userdata(d) != (nth == 0 ? (void *) 0 : (void *) &dl_data)) bad = "not the user data the program set";
+#if EV_FORK_ENABLE
+    ev_fork_init(&w->f, dl_fork_cb); ev_fork_start(d, &w->f); ev_unref(d);
+#endif
+    ev_timer_init(&w->t, dl_timer_cb, 0.020, 0.); ev_timer_start(d, &w->t);
+    took = ev_clock_now();
+    ev_run(d, 0);
+    took = ev_clock_now() - took;
+    if (!bad && (dl_hits[DL_TIMER] != 1 || took < 0.0195)) bad = "a run that ends before its 20 ms timer";
+    if (!bad && (nth == 0 ? dl_released || dl_acquired : dl_released < 1 || dl_released != dl_acquired)) bad = "a wait without the release and acquire callbacks the program set";
+    if (!bad && dl_hits[DL_FORK]) bad = "a fork watcher told of another loop's fork";
+#ifndef _WIN32
+    ev_io_init(&w->io, dl_io_cb, rd, EV_READ); ev_io_start(d, &w->io); /* readable, never read */
+#else
+    (void) rd;
+#endif
+    ev_timer_init(&w->soon, dl_timer_cb, 0.002, 0.); ev_timer_start(d, &w->soon);
+#if EV_PERIODIC_ENABLE
+    ev_periodic_init(&w->p, dl_periodic_cb, ev_time() + 0.005, 0., 0); ev_periodic_start(d, &w->p);
+#endif
+#if EV_SIGNAL_ENABLE && !defined(_WIN32)
+    ev_signal_init(&w->s, dl_signal_cb, SIGUSR1); ev_signal_start(d, &w->s);
+    raise(SIGUSR1);
+#endif
+#if EV_ASYNC_ENABLE
+    ev_async_init(&w->a, dl_async_cb); ev_async_start(d, &w->a);
+    ev_async_send(d, &w->a);
+#endif
+    for (i = 0; i < 2000 && !all; ++i) {
+        ev_run(d, EVRUN_NOWAIT);
+        all = dl_hits[DL_TIMER] >= 2;
+#ifndef _WIN32
+        all = all && dl_hits[DL_IO];
+#endif
+#if EV_PERIODIC_ENABLE
+        all = all && dl_hits[DL_PERIODIC];
+#endif
+#if EV_SIGNAL_ENABLE && !defined(_WIN32)
+        all = all && dl_hits[DL_SIGNAL];
+#endif
+#if EV_ASYNC_ENABLE
+        all = all && dl_hits[DL_ASYNC];
+#endif
+        if (!all) msleep(1);
+    }
+    if (!bad && !all) bad = "a watcher never told";
+    if (nth != 1) { /* set in the first, taken back in the third: the second says no word of them */
+        ev_set_userdata(d, nth ? (void *) 0 : (void *) &dl_data);
+        ev_set_loop_release_cb(d, nth ? 0 : dl_release, nth ? 0 : dl_acquire);
+    }
+    ev_loop_fork(d); /* dropped with this loop */
+    if (nth != 1) { /* the second leaves its watchers started */
+#ifndef _WIN32
+        ev_io_stop(d, &w->io);
+#endif
+#if EV_PERIODIC_ENABLE
+        ev_periodic_stop(d, &w->p);
+#endif
+#if EV_SIGNAL_ENABLE && !defined(_WIN32)
+        ev_signal_stop(d, &w->s);
+#endif
+#if EV_ASYNC_ENABLE
+        ev_async_stop(d, &w->a);
+#endif
+#if EV_FORK_ENABLE
+        ev_ref(d); ev_fork_stop(d, &w->f);
+#endif
+    }
+    ev_loop_destroy(d);
+    return bad;
+}
+static void test_default_loop_lives(void) {
+    static const struct { unsigned int flag; const char *name; } all[] = {
+        {EVBACKEND_SELECT, "select"}, {EVBACKEND_POLL, "poll"}, {EVBACKEND_EPOLL, "epoll"}, {EVBACKEND_KQUEUE, "kqueue"},
+        {EVBACKEND_PORT, "event ports"}, {EVBACKEND_LINUXAIO, "linux aio"}, {EVBACKEND_IOURING, "io_uring"},
+    };
+    static struct dl_life lives[sizeof all / sizeof *all][3];
+    int                   fds[2] = {-1, -1};
+    size_t                i;
+    int                   k;
+#ifndef _WIN32
+    if (pipe(fds) != 0 || write(fds[1], "x", 1) != 1) { OK(0, "the default loop made three times: no pipe"); return; }
+#endif
+    for (i = 0; i < sizeof all / sizeof *all; ++i)
+        if (ev_supported_backends() & all[i].flag) {
+            const char *bad = 0;
+            char        name[240];
+            for (k = 0; k < 3 && !bad; ++k)
+                bad = dl_live(&lives[i][k], all[i].flag, fds[0], k);
+            if (bad && k == 1 && !strncmp(bad, "no loop", 7)) {
+                snprintf(name, sizeof name, "%s: the default loop made, used and destroyed three times", all[i].name);
+                SKIP(name, bad);
+                continue;
+            }
+            snprintf(name, sizeof name, "%s: the default loop made, used and destroyed three times is each time a new one%s%s (QB-1284)", all[i].name, bad ? "; the last made has " : "", bad ? bad : "");
+            OK(!bad, name);
+        }
+#ifndef _WIN32
+    close(fds[0]);
+    close(fds[1]);
+#endif
+}
+
 /* ---- a thousand timers all fire ---- */
 static int  many_fired;
 static void many_cb(struct ev_loop *l, ev_timer *w, int r) {
@@ -3164,6 +3326,11 @@ int main(void) {
     test_interrupted_wait();
 #endif
     test_default_loop_recreated();
+#ifdef __linux__
+    on_own_thread_case(test_default_loop_lives, "the default loop made three times");
+#else
+    test_default_loop_lives();
+#endif
     test_many_timers();
     test_async_from_thread();
     test_nowait_async();

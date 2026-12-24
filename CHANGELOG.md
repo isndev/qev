@@ -257,6 +257,17 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   as it is handed over, before a program that supplies the clock itself (`ev_now_set`) can have supplied one. One
   reading of the clock for each loop made, nothing in a pass. Cases: `test-loops` slows the making of a loop on every
   backend, `test-linux-internals` the calls that make an epoll set, a ring and an aio context.
+- **A wall clock set just after the loop read it is the loop's at once (qb Huly QB-1284).** With `QB_EV_USE_TIMERFD`,
+  the timerfd told the loop of the change, and the next pass, within half a second of the loop's last reading, computed
+  the old time again: a periodic the change had made due was told at the end of the wait, 3 s late where the clock was
+  set 3 s forward, and a rescheduler was asked a second time at the next reading. In v5.2.0 too. The offset the loop
+  computes its time with moves with the change. Cases: `test-linux-internals`, forward, back, and met by the timerfd
+  made again after `ev_loop_fork`.
+- **Linux aio: a signal is told on a loop made with `EVFLAG_SIGNALFD` (qb Huly QB-1284).** The kernel's aio poll asks a
+  descriptor again from a thread of its own, where a signalfd has none of the program's signals to show: the poll never
+  completed, and no `ev_signal` or `ev_child` watcher of the loop was ever told. In v5.2.0 too. Such a loop takes its
+  signals through its pipe, as where the kernel refuses `signalfd`. Case: `test-linux-internals`, four raises on epoll,
+  through the signalfd, and on linux aio.
 - **A kqueue pass reports what is ready, and waits, after a watched descriptor was closed (qb Huly QB-1283).** A watcher
   stopped before its descriptor is closed leaves the loop the removal of the descriptor's filter for its next pass, and
   that change finds the descriptor gone: no filter on XNU (ENOENT -- the close dropped them, and a removal looks for no

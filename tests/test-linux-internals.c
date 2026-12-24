@@ -35,8 +35,9 @@
  * before it counts on them are renamed to wrappers that refuse on demand (Huly QB-1284): epoll_pwait2 refused at the
  * loop's question leaves the loop on epoll_wait whatever the errno, and failing later, once it worked, is an error
  * still; the realtime timerfd whose arming is refused is no timerfd; a ring whose kernel does not keep what
- * overflows its completion queue is no backend. The default loop's second life is held on each road its first can end by
- * (Huly QB-1284).
+ * overflows its completion queue is no backend. The default loop's second life is held on each road its first can end by,
+ * a wall clock set just after the loop read it is the loop's at once, and a linux aio loop asked for a signalfd is told
+ * its signals through the pipe (Huly QB-1284).
  *
  * Registered by CMake only on Linux with <sys/timerfd.h>.
  */
@@ -3904,6 +3905,113 @@ static void second_life_group(void *p) {
 #endif
 }
 
+/* ---- a wall clock set just after the loop read it (Huly QB-1284) ----
+   The loop reads the wall clock every half second and adds the offset it had then to the monotonic clock in between.
+   The timerfd told it of the jump at once, its callback read the new clock -- and the next pass, inside that half
+   second, computed the old one again: a periodic the jump had made due was told at the end of the wait. The offset
+   moves with the jump now, so that ev_now() is the new clock, a rescheduler is asked once -- not a second time when
+   the clock is next read --, and a re-arm after ev_loop_fork() that meets the jump does the same. The machine's clock
+   is not touched: the loop is made to have read one `jump` seconds away from it. */
+static void wall_jump_row(int *expected, const char *what, double jump, int by_fork) {
+    struct ev_loop *l = ev_loop_new(EVFLAG_AUTO);
+    ev_periodic     due, asked;
+    char            name[360];
+    int             told, once, later, up;
+    double          off;
+    ev_periodic_init(&asked, per_cb, 0., 0., rs_cb);
+    ev_periodic_start(l, &asked); /* makes the timerfd */
+    up = ev_is_active(&l->timerfd_w);
+    l->rtmn_diff -= jump;
+    ev_now_update(l); /* what the loop reads until it is told */
+    ev_periodic_init(&due, per_cb, ev_now(l) + (jump > 0. ? jump - 0.5 : 0.5), 0., 0);
+    ev_periodic_start(l, &due);
+    rs_calls = per_hits = 0;
+    if (by_fork) {
+        ev_loop_fork(l);
+        ev_run(l, EVRUN_NOWAIT);
+    } else
+        timerfd_wakes(l);
+    ev_run(l, EVRUN_NOWAIT);
+    told = per_hits; once = rs_calls; off = ev_now(l) - ev_time();
+    l->now_floor -= 1.; /* the next reading of the wall clock is due */
+    ev_run(l, EVRUN_NOWAIT);
+    later = rs_calls - once;
+    ev_periodic_stop(l, &due);
+    ev_periodic_stop(l, &asked);
+    ev_loop_destroy(l);
+    *expected += 1;
+    snprintf(name, sizeof name, "the wall clock set 3 s %s, less than half a second after the loop read it: ev_now() is the new clock at the next pass (%+.3f s from it), a periodic due %s is told %d time(s), a rescheduler asked %d time(s), then %d more at the next reading (QB-1284)",
+             what, off, jump > 0. ? "by it" : "half a second later on the old one", told, once, later);
+    OK(up && off > -0.25 && off < 0.25 && told == (jump > 0.) && once == 1 && later == 0, name);
+}
+static void wall_jump_group(void *p) {
+    int *const expected = (int *) p;
+    wall_jump_row(expected, "forward", 3., 0);
+    wall_jump_row(expected, "back", -3., 0);
+    wall_jump_row(expected, "forward and met by the timerfd made again after ev_loop_fork()", 3., 1);
+}
+
+/* ---- a signal on a linux aio loop asked for a signalfd (Huly QB-1284) ----
+   The kernel's aio poll asks a descriptor again from a thread of its own; a signalfd answers for the thread that asks,
+   and no signal is pending there: the poll never completed, and no signal was ever told. The pipe serves such a loop,
+   as it does where signalfd() is refused; an epoll loop keeps the signalfd it was asked for. */
+#if EV_SIGNAL_ENABLE && EV_USE_SIGNALFD
+static int  sg_hits;
+static void sg_cb(struct ev_loop *l, ev_signal *w, int r) { (void) l; (void) w; (void) r; ++sg_hits; }
+static int  sg_told_of_four(unsigned int flag, int *by_signalfd) {
+    struct ev_loop *l = ev_loop_new(flag | EVFLAG_NOENV | EVFLAG_SIGNALFD);
+    ev_signal       w;
+    int             i, k, told = 0;
+    if (!l || ev_backend(l) != flag) {
+        if (l)
+            ev_loop_destroy(l);
+        return -1;
+    }
+    ev_signal_init(&w, sg_cb, SIGUSR1);
+    ev_signal_start(l, &w);
+    *by_signalfd = l->sigfd >= 0;
+    for (i = 0; i < 4; ++i) {
+        ev_run(l, EVRUN_NOWAIT);
+        sg_hits = 0;
+        raise(SIGUSR1);
+        for (k = 0; k < 100 && !sg_hits; ++k) {
+            ev_run(l, EVRUN_NOWAIT);
+            if (!sg_hits)
+                msleep(1);
+        }
+        told += sg_hits == 1;
+    }
+    signal(SIGUSR1, SIG_IGN); /* one never read ends nothing as the signalfd's mask is lifted */
+    ev_signal_stop(l, &w);
+    signal(SIGUSR1, SIG_DFL);
+    ev_loop_destroy(l);
+    return told;
+}
+#endif
+static void signal_flag_group(void *p) {
+    int *const expected = (int *) p;
+#if EV_SIGNAL_ENABLE && EV_USE_SIGNALFD
+    static const struct { unsigned int flag; const char *name; int signalfd; } on[] = {
+        {EVBACKEND_EPOLL, "an epoll loop", 1}, {EVBACKEND_LINUXAIO, "a linux aio loop", 0}};
+    size_t i;
+    for (i = 0; i < sizeof on / sizeof on[0]; ++i) {
+        char name[240];
+        int  by = -1, told = sg_told_of_four(on[i].flag, &by);
+        if (told < 0) {
+            snprintf(name, sizeof name, "a signal on %s made with EVFLAG_SIGNALFD", on[i].name);
+            SKIP(name, "no loop on this backend here");
+            continue;
+        }
+        *expected += 1;
+        snprintf(name, sizeof name, "a signal raised four times on %s made with EVFLAG_SIGNALFD is told %d time(s), through the %s (QB-1284)", on[i].name, told, by ? "signalfd" : "pipe");
+        OK(told == 4 && by == on[i].signalfd, name);
+    }
+#else
+    (void) expected;
+    SKIP("a signal on a loop made with EVFLAG_SIGNALFD", "signalfd is not compiled in");
+#endif
+}
+
 int main(void) {
     int r, expected, aio_ok;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -3946,6 +4054,8 @@ int main(void) {
     on_own_thread(late_refusal_group, &expected, "calls refused once the loop is up");
     on_own_thread(getevents_refused_group, &expected, "io_uring's entry for the backlog refused");
     on_own_thread(second_life_group, &expected, "the default loop's second life");
+    on_own_thread(wall_jump_group, &expected, "a wall clock set just after the loop read it");
+    on_own_thread(signal_flag_group, &expected, "a signal on a loop asked for a signalfd");
 
     {
         unsigned count = 9;
@@ -4246,8 +4356,9 @@ int main(void) {
        then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the fallback
        served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain rests on
        (three) -- epoll's watcher started while the wait runs (one), epoll's restart (two), the clock of a loop slow to
-       make (four; three in the build for size) and the default loop made again after each way one ends (twelve; eleven
-       there): 142 on a host with them all, 128 in the build for size, whose linux aio calls pass through ev.c's asm block (the wrappers
+       make (four; three in the build for size), the default loop made again after each way one ends (twelve; eleven
+       there), a wall clock set just after the loop read it (three) and a signal under EVFLAG_SIGNALFD (two): 147 on a
+       host with them all, 133 in the build for size, whose linux aio calls pass through ev.c's asm block (the wrappers
        are compiled wherever linux aio, io_uring or the clock syscall needs them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks

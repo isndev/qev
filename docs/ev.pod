@@ -543,7 +543,9 @@ I<signalfd> API for its C<ev_signal> (and C<ev_child>) watchers. This API
 delivers signals synchronously, which makes it both faster and might make
 it possible to get the queued signal data. It can also simplify signal
 handling with threads, as long as you properly block signals in your
-threads that are not interested in handling them.
+threads that are not interested in handling them. qev: a loop on the linux
+aio backend takes its signals through its pipe even so, as where the kernel
+has no signalfd, for its poll of a signalfd never completes.
 
 Signalfd will not be used by default as this changes your signal mask, and
 there are a lot of shoddy libraries and programs (glib's threadpool for

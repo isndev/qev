@@ -2792,6 +2792,7 @@ static void late_refusal_group(void *p) {
             if (a[0] >= 0) close(a[0]);
             if (a[1] >= 0) close(a[1]);
         }
+#if EV_EMBED_ENABLE
         /* embedded in an epoll loop: the embedder watches the ring's descriptor, and moves to the epoll set's */
         {
             struct ev_loop *outer = ev_loop_new(EVBACKEND_EPOLL | EVFLAG_NOENV);
@@ -2818,6 +2819,10 @@ static void late_refusal_group(void *p) {
             if (outer)
                 ev_loop_destroy(outer);
         }
+#else
+        --*expected;
+        SKIP("io_uring_enter refused in a loop embedded in another", "ev_embed is not compiled in (EV_FEATURES)");
+#endif
     }
 #else
     SKIP("io_uring refused one of its calls once the loop is up", "io_uring, or epoll, is not compiled in");
@@ -3281,9 +3286,8 @@ int main(void) {
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
        rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 86 on a host
        with them all (82 in the build for size, whose linux aio calls pass through ev.c's asm block), 67 without linux
-       aio, 77 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
-       io_uring or the clock syscall needs
-       them). A group skips only where the
+       aio, 77 without a pseudo-terminal (the wrappers are compiled wherever linux aio, io_uring or the clock syscall
+       needs them), one fewer of each in a build without ev_embed. A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never
        of a loop: a timerfd (since 2.6.25) and inotify (since 2.6.13) LIBEV_FLAGS does not decline, a backend it asks
        that the host can give, inotify's files under /tmp, epoll compiled in, epoll_pwait2 and a ring that keeps its

@@ -510,9 +510,11 @@ static void test_stopped_readable_socket(void) {
     for (int i = 0; i < SR_RUNS && setup == 1; ++i)
         for (int m = SR_LATE; m >= SR_NONE && setup == 1; --m) { /* interleaved: a drift of the host meets every leg */
             int waits = 0, fired = 0;
-            do /* made again, ten times in all: the host stopped the thread for the timer's whole 100 ms, and left no wait */
+            for (;;) { /* made again, ten times in all: the host stopped the thread for the timer's whole 100 ms, and left no wait */
                 setup = sr_pass(m, &took[m][i], &waits, &fired);
-            while (setup == 1 && waits == 0 && fired && took[m][i] >= 0.1 && again++ < 10);
+                if (setup != 1 || waits || !fired || took[m][i] < 0.1 || again == 10) break;
+                printf("  NOTE  wepoll: %s: no wait, the 100 ms timer due before it (%.1f ms): made again, %d of 10\n", leg[m], took[m][i] * 1e3, ++again);
+            }
             if (setup != 1) break;
             if (took[m][i] < 0.05) ++at_once[m];
             if (fired == 0) ++unfired[m];

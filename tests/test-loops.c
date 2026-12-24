@@ -67,6 +67,14 @@ static void msleep(int ms) { Sleep((DWORD) ms); }
 static int g_fail = 0, g_run = 0, g_skip = 0;
 #define OK(cond, name)   do { ++g_run; if (cond) printf("  PASS  %s\n", (name)); else { printf("  FAIL  %s\n", (name)); ++g_fail; } } while (0)
 #define SKIP(name, why)  do { ++g_skip; printf("  SKIP  %s (%s)\n", (name), (why)); } while (0)
+/* A timed case is made again only when its own pass ran past its bound, read on the loop's clock by the thread that made
+   it: a host that stops the thread does that, and no reading tells it from a pass that is late. So many tries at most,
+   and a line for each: a defect is one at every try. A pass that kept its bound is judged at once, whatever it did. */
+static int made_again(const char *what, int *tries, int most, ev_tstamp took, ev_tstamp bound) {
+    if (took < bound || ++*tries >= most) return 0;
+    printf("  NOTE  %s: try %d of %d: %.4f s, not under %.3f s: made again\n", what, *tries, most, (double) took, (double) bound);
+    return 1;
+}
 
 static void wd_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; ev_break(l, EVBREAK_ALL); }
 static void stop_cb(struct ev_loop *l, ev_timer *w, int r) { (void)w; (void)r; ev_break(l, EVBREAK_ALL); }
@@ -803,16 +811,17 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
         if (pipe(fds) != 0) { snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass", backend); SKIP(name, "pipe()"); ev_loop_destroy(l); return 0; }
         if (write(fds[1], "x", 1) != 1) { snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass", backend); SKIP(name, "write()"); close(fds[0]); close(fds[1]); ev_loop_destroy(l); return 0; }
         int tries = 0;
-        do { /* a pass the host stopped is made again, three tries at most: one that waits does at each */
+        snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass", backend);
+        do {
             if (tries) { ev_io_stop(l, &on_closed); ev_timer_stop(l, &timer); }
             cd_readable = cd_fired = cd_events = 0;
             ev_io_init(&on_closed, cd_read_cb, fds[0], EV_READ); ev_io_start(l, &on_closed);
-            began = ev_time();
+            began = ev_clock_now();
             ev_now_update(l);
             ev_timer_init(&timer, cd_timer_cb, 0.5, 0.); ev_timer_start(l, &timer);
             ev_run(l, EVRUN_ONCE);
-            took = ev_time() - began;
-        } while (took >= 0.25 && ++tries < 3);
+            took = ev_clock_now() - began;
+        } while (made_again(name, &tries, 3, took, 0.25));
         snprintf(name, sizeof name, "%s: a ready descriptor ends a blocking pass at once (%.3f s)", backend, (double) took);
         OK(cd_readable == 1 && took < 0.25 && cd_fired == 0, name);
         ev_io_stop(l, &on_closed);
@@ -889,27 +898,29 @@ static int closed_descriptor_pass_on(unsigned int flag, const char *backend) {
         close(gone);
         ev_tstamp again_took;
         int       tries = 0, told, again_told;
-        do { /* the pair made again when the host stopped one of the two, three times at most: a pass that waits does at each */
+        snprintf(name, sizeof name, "%s: a killed descriptor told without waiting", backend);
+        do { /* the pair made again when the slower of the two ran past its bound, and the other did what it must */
             cd_readable = cd_fired = cd_events = 0;
             cd_restart = 1;
-            began = ev_time();
+            began = ev_clock_now();
             ev_now_update(l);
             ev_timer_init(&timer, cd_timer_cb, 0.5, 0.); ev_timer_start(l, &timer);
             ev_io_init(&on_closed, cd_read_cb, gone, EV_READ); ev_io_start(l, &on_closed);
             ev_run(l, EVRUN_ONCE);
-            took = ev_time() - began;
+            took = ev_clock_now() - began;
             told = cd_readable == 1 && (cd_events & EV_ERROR) && cd_fired == 0;
             cd_restart = cd_events = 0;
             ev_timer_stop(l, &timer);
-            began = ev_time();
+            began = ev_clock_now();
             ev_now_update(l);
             ev_timer_set(&timer, 0.5, 0.); ev_timer_start(l, &timer);
             ev_run(l, EVRUN_ONCE);
-            again_took = ev_time() - began;
+            again_took = ev_clock_now() - began;
             again_told = cd_readable == 2 && (cd_events & EV_ERROR) && cd_fired == 0;
             ev_io_stop(l, &on_closed);
             ev_timer_stop(l, &timer);
-        } while ((took >= 0.25 || again_took >= 0.25) && ++tries < 3);
+        } while ((told || took >= 0.25) && (again_told || again_took >= 0.25) &&
+                 made_again(name, &tries, 3, took > again_took ? took : again_took, 0.25));
         snprintf(name, sizeof name, "%s: a killed descriptor is told EV_ERROR without the pass waiting its timeout (%.3f s)", backend, (double) took);
         OK(told && took < 0.25, name);
         snprintf(name, sizeof name, "%s: started again by its callback, the killed watcher is asked for again and told again at the next pass (%.3f s)", backend, (double) again_took);
@@ -931,11 +942,12 @@ static void cd_leg_run(void *p) { struct cd_leg *g = (struct cd_leg *) p; g->ran
    be made again (postfork): the pass ends there, and the next one rebuilds the set. Were the wait made again -- the
    event fed nothing --, it would return that same event at once, level-triggered and still in the set: a spin to the
    deadline. Counted, not timed: on epoll the loop's release callback runs once per wait -- one as written, thousands
-   made again. A pass that made none, its 0.1 s timer due before it began (the host stopped the thread), shows nothing:
-   the case is made again, three tries at most. Returns 0 for that, 1 once judged or skipped. */
+   made again. A pass that made none and ran past its timer's 0.1 s, due before it began (the host stopped the thread),
+   shows nothing: the case is made again, three tries at most, and says so. Returns 0 for that, 1 once judged or
+   skipped. */
 static int  rr_waits;
 static void rr_on_release(struct ev_loop *l) { (void) l; ++rr_waits; }
-static int refused_removal_on_epoll(int reopened, int last) {
+static int refused_removal_on_epoll(int reopened, int tries) {
     char            name[320];
     ev_io           w;
     ev_timer        timer;
@@ -967,16 +979,18 @@ static int refused_removal_on_epoll(int reopened, int last) {
     }
     rr_waits = 0;
     ev_set_loop_release_cb(l, rr_on_release, 0);
-    began = ev_time();
+    began = ev_clock_now();
     ev_now_update(l);
     ev_timer_init(&timer, cd_timer_cb, 0.1, 0.); ev_timer_start(l, &timer);
     ev_run(l, EVRUN_ONCE);
-    took = ev_time() - began;
+    took = ev_clock_now() - began;
     ev_set_loop_release_cb(l, 0, 0);
     snprintf(name, sizeof name, "epoll: a removal the kernel refuses after %s ends the pass, its set to be made again: one wait, never the wait made again on the same event (%d waits, %.3f s)", what, rr_waits, (double) took);
-    judged = last || rr_waits || took < 0.1;
+    judged = tries == 3 || rr_waits || took < 0.1;
     if (judged)
         OK(rr_waits == 1 && cd_readable == 0, name);
+    else
+        printf("  NOTE  epoll: a removal the kernel refuses after %s: try %d of 3: no wait, the 0.1 s timer due before it (%.3f s): made again\n", what, tries, (double) took);
     ev_timer_stop(l, &timer);
     ev_run(l, EVRUN_NOWAIT); /* the next pass makes the set again */
     ev_loop_destroy(l);
@@ -1009,7 +1023,7 @@ static void test_closed_descriptor_pass(void) {
     if (have & EVBACKEND_EPOLL) {
         int reopened, tries;
         for (reopened = 0; reopened < 2; ++reopened)
-            for (tries = 1; !refused_removal_on_epoll(reopened, tries == 3); ++tries) {}
+            for (tries = 1; !refused_removal_on_epoll(reopened, tries); ++tries) {}
     }
 #endif
 }
@@ -1228,8 +1242,10 @@ static void interrupted_wait_on(unsigned int flag, const char *backend, int ends
 /* Under an io collect interval and with no signal at all, a pass ends at its timer: the wait that follows the sleep
    must be armed against the clock read as it begins. The sleep is seen taken -- the first release at 0.14 s or later
    --, or the leg proved nothing (io_uring's absolute timerfd, the one backend whose wait is armed
-   absolute; Linux only, as io_uring is). Made again, three tries at most, when a host's stop took the interval, or
-   carried the pass past its bound: interrupted_wait_on() says how it is timed. */
+   absolute; Linux only, as io_uring is). The interval counts from the loop's time, read between read_at and began, so the
+   release comes 0.15 s after read_at or later: before 0.14 s of began, 10 ms or more went between those two or the
+   sleep was not taken. Made again, three tries at most and each said, when they did, or when the pass ran past its
+   bound: interrupted_wait_on() says how it is timed. */
 static void collect_interval_pass_on(unsigned int flag, const char *backend) {
     char            name[400];
     ev_timer        t;
@@ -1246,6 +1262,7 @@ static void collect_interval_pass_on(unsigned int flag, const char *backend) {
     ev_set_loop_release_cb(l, iw_on_release, 0);
     ev_set_io_collect_interval(l, 0.15);
     ev_run(l, EVRUN_NOWAIT); /* the loop's own start-up done before the pass measured */
+    snprintf(name, sizeof name, "%s: a pass under an io collect interval", backend);
     do {
         iw_fired          = 0;
         iw_released       = -1.;
@@ -1258,7 +1275,7 @@ static void collect_interval_pass_on(unsigned int flag, const char *backend) {
         took = ev_clock_now() - began;
         ev_timer_stop(l, &t);
         waited = iw_released < 0. ? -1. : iw_released - began;
-    } while ((waited < 0.14 || took >= 0.6) && took < 2. && ++tries < 3);
+    } while (took < 2. && (waited < 0.14 ? made_again(name, &tries, 3, began - read_at, 0.01) : made_again(name, &tries, 3, took, 0.6)));
     snprintf(name, sizeof name, "%s: under an io collect interval of 0.15 s and with no signal, the pass ends at its 0.4 s timer -- its wait is armed against the clock read as it begins, not the loop's time, which the sleep left behind (%.3f s, the wait from %.3f s)", backend, (double) took, (double) waited);
     OK(waited >= 0.14 && took + began - read_at >= 0.39 && took < 0.6 && iw_fired == 1, name);
     ev_loop_destroy(l);
@@ -1267,8 +1284,8 @@ static void collect_interval_pass_on(unsigned int flag, const char *backend) {
    deadline; Linux only, as io_uring is). The first pass must have ended on the pipe with its 0.10 s timer unfired --
    that is what leaves the timerfd standing --, and the check says where that deadline was as the second pass began:
    a host that stalled between the two makes the leg "ahead" a second leg "behind", said, never a failure; one that
-   stalled before the first pass, its 0.10 s gone, left nothing standing, and the leg is made again, three tries at
-   most, as it is when the second pass ran past its bound. The pipe's
+   stalled before the first pass, its 0.10 s gone and its timer fired, left nothing standing, and the leg is made again,
+   three tries at most and each said, as it is when the second pass ran past its bound. The pipe's
    byte is read by its callback, so that the descriptor is quiet when its watcher is stopped: the leg is about the
    deadline alone, on any backend (left readable and open, a stopped descriptor ended the next pass at once on epoll,
    which takes a descriptor out of the kernel's set only at the event that follows its stop -- upstream libev's, and
@@ -1281,7 +1298,7 @@ static void standing_deadline_pass_on(unsigned int flag, const char *backend, in
     int             fds[2];
     ev_io           p;
     ev_timer        a, b;
-    ev_tstamp       began_first = 0., read_at = 0., began = 0., took = 0.;
+    ev_tstamp       first_at, first_took, began_first = 0., read_at = 0., began = 0., took = 0.;
     int             tries = 0;
     struct ev_loop *l = ev_loop_new(flag | EVFLAG_NOENV);
     snprintf(name, sizeof name, "%s: a pass after one that left a deadline standing, that deadline %s", backend, behind ? "already behind" : "still ahead");
@@ -1291,11 +1308,13 @@ static void standing_deadline_pass_on(unsigned int flag, const char *backend, in
     do {
         (void) !write(fds[1], "x", 1);
         st_pipe = st_first = 0;
+        first_at = ev_clock_now();
         ev_now_update(l);
         ev_timer_init(&a, st_first_cb, 0.10, 0.); ev_timer_start(l, &a);
         ev_io_init(&p, st_pipe_cb, fds[0], EV_READ); ev_io_start(l, &p);
         began_first = ev_clock_now();
         ev_run(l, EVRUN_ONCE); /* sized for the 0.10 s timer, ended at once by the pipe */
+        first_took = ev_clock_now() - first_at;
         ev_io_stop(l, &p);
         ev_timer_stop(l, &a);
         while (behind && ev_clock_now() < began_first + 0.15)
@@ -1308,7 +1327,7 @@ static void standing_deadline_pass_on(unsigned int flag, const char *backend, in
         ev_run(l, EVRUN_ONCE);
         took = ev_clock_now() - began;
         ev_timer_stop(l, &b);
-    } while (st_pipe == 1 && (st_first || took >= 0.6) && took < 2. && ++tries < 3);
+    } while (st_pipe == 1 && took < 2. && (st_first ? made_again(name, &tries, 3, first_took, 0.10) : made_again(name, &tries, 3, took, 0.6)));
     snprintf(name, sizeof name, "%s: a pass an event ended left a deadline standing 0.10 s from its start, its timer stopped since; the next pass, that deadline %s as it begins (%.3f s after the first), ends at its own 0.4 s timer and not at the standing one (%.3f s)", backend, began - began_first < 0.10 ? "still ahead" : "already behind", (double) (began - began_first), (double) took);
     OK(st_pipe == 1 && st_first == 0 && took + began - read_at >= 0.39 && took < 0.6 && iw_fired == 1, name);
     close(fds[0]);
@@ -1458,7 +1477,7 @@ static const char *dl_live(struct dl_life *w, unsigned int flag, int rd, int nth
     struct ev_loop *d = ev_default_loop(flag | EVFLAG_NOENV);
     const char     *bad = 0;
     ev_tstamp       took;
-    int             i, all = 0;
+    int             i, all = 0, tries = 0;
     if (!d || ev_backend(d) != flag) {
         if (d) ev_loop_destroy(d);
         return "no loop on this backend here";
@@ -1471,15 +1490,14 @@ static const char *dl_live(struct dl_life *w, unsigned int flag, int rd, int nth
 #if EV_FORK_ENABLE
     ev_fork_init(&w->f, dl_fork_cb); ev_fork_start(d, &w->f); ev_unref(d);
 #endif
-    for (i = 0; i < 3; ++i) { /* again when the 20 ms were over before the run began: the callbacks are read in a wait */
+    do { /* again when the run made no wait and its 20 ms were over: the callbacks are read in a wait */
         dl_hits[DL_TIMER] = 0;
         took = ev_clock_now(); /* before the loop's time is read for the timer: the 20 ms are whole from here */
         ev_now_update(d);
         ev_timer_init(&w->t, dl_timer_cb, 0.020, 0.); ev_timer_start(d, &w->t);
         ev_run(d, 0);
         took = ev_clock_now() - took;
-        if (nth == 0 || dl_released || dl_hits[DL_TIMER] != 1) break;
-    }
+    } while (nth != 0 && !dl_released && dl_hits[DL_TIMER] == 1 && made_again("the default loop made again, a run over a 20 ms timer", &tries, 3, took, 0.020));
     if (!bad && (dl_hits[DL_TIMER] != 1 || took < 0.020)) bad = "a run that ends before its 20 ms timer";
     if (!bad && (nth == 0 ? dl_released || dl_acquired : dl_released < 1 || dl_released != dl_acquired)) bad = "a wait without the release and acquire callbacks the program set";
     if (!bad && dl_hits[DL_FORK]) bad = "a fork watcher told of another loop's fork";
@@ -1883,7 +1901,7 @@ static void test_nowait_clock(void) {
     {                                     /* the read is what an expiring timer is judged against */
         /* the loop's time read again before the start: the row above is written after the pass that read it, and a line
            can take longer than the 3 ms. A pass that did not run at once -- the 3 ms over by the loop's own clock as it
-           ended -- says nothing, and is made again. */
+           ended -- says nothing, and is made again, five tries at most. */
         ev_timer  soon;
         ev_tstamp began, took;
         int       tries = 0;
@@ -1896,7 +1914,7 @@ static void test_nowait_clock(void) {
             tick_fired = 0;
             ev_run(l, EVRUN_NOWAIT);
             took = ev_clock_now() - began;
-        } while (took >= 0.003 && ++tries < 5);
+        } while (made_again("a NOWAIT pass beside a timer 3 ms out", &tries, 5, took, 0.003));
         OK(tick_fired == 0 && took < 0.003, "a timer 3 ms out does not fire on a pass that runs at once");
         msleep(5);
         ev_run(l, EVRUN_NOWAIT);
@@ -2495,13 +2513,13 @@ static void test_iouring_nowait_overflow(void) {
  * timer slack (50 us by default). The MINIMUM is kept, and the first round under 800 us is enough: the
  * millisecond path cannot return before 1 ms, so that round is the nanosecond path and nothing else, and
  * a loaded host only ever moves a round upward -- twenty in a row at times, hence five hundred at
- * most. The kernel is asked first, the same question the loop asks at init: where the call does not
+ * most, each of those past the bound printed; a round that did not fire its timer is judged at once. The kernel is asked first, the same question the loop asks at init: where the call does not
  * work -- a kernel without it (< 5.11), a filter that refuses it -- the loop waits through epoll_wait
  * and the case is a SKIP, never a FAIL. */
 static void test_epoll_ns_wait(void) {
     const char *name = "epoll: a blocking run over a 200 us timer returns under 800 us at least once in 500 (epoll_pwait2 -- QB-196)";
 #if EV_USE_EPOLL_PWAIT2
-    struct ev_loop *l; ev_timer t; ev_tstamp best = 1.0; int i;
+    struct ev_loop *l; ev_timer t; ev_tstamp best = 1.0; int i, late = 0;
     if (!(ev_supported_backends() & EVBACKEND_EPOLL)) { SKIP(name, "epoll not compiled in"); return; }
     {
         struct timespec zero = {0, 0}; struct epoll_event e[1];
@@ -2515,12 +2533,15 @@ static void test_epoll_ns_wait(void) {
         ev_tstamp t0, dt;
         tick_fired = 0;
         ev_timer_init(&t, tick_cb, 0.0002, 0.0); ev_timer_start(l, &t);
-        t0 = ev_time();
+        t0 = ev_clock_now();
         ev_run(l, 0);
-        dt = ev_time() - t0;
+        dt = ev_clock_now() - t0;
         ev_timer_stop(l, &t);
-        if (tick_fired == 1 && dt < best) best = dt;
+        if (tick_fired != 1) { best = 1.0; break; }
+        if (dt < best) best = dt;
+        if (dt >= 0.0008) printf("%s%.0f", late++ ? " " : "  NOTE  epoll, a run over a 200 us timer: made again after these, not under 800 us: ", dt * 1e6);
     }
+    if (late) printf("\n");
     printf("        blocking run over a 200 us timer under epoll: the best of %d returned after %.0f us\n", i, best * 1e6);
     OK(best < 0.0008, name);
     ev_loop_destroy(l);
@@ -2885,8 +2906,9 @@ static void test_linuxaio_fallback(void) {
  * closed it -- a preemption at either end left the loop's clock measuring less than the 50 ms, and
  * the test failed about once in ten runs on a loaded host. The upper bound is the wall time the
  * readings actually spanned, not a constant a long stall can exceed. A stall inside the window
- * leaves no time to read in: a window with too few readings is opened again, five at most -- the
- * system tick moves a few times in every one of them. */
+ * leaves no time to read in: a window with too few readings is opened again, five at most and each
+ * said, when two readings back to back were a millisecond or more apart -- the system tick moves a
+ * few times in every one of them. */
 static ev_tstamp clock_reading(struct ev_loop *l, ev_tstamp last, int *distinct, int *backwards) {
     ev_tstamp now;
     ev_now_update(l);
@@ -2897,19 +2919,24 @@ static ev_tstamp clock_reading(struct ev_loop *l, ev_tstamp last, int *distinct,
 }
 static void test_clock_resolution(void) {
     struct ev_loop *l = ev_loop_new(EVFLAG_AUTO);
-    ev_tstamp w0, w1, t0, first, last;
+    ev_tstamp w0, w1, t0, t, read_at, stopped, first, last;
     int distinct = 0, backwards = 0, tries = 0;
     do {
         distinct = 0;
         w0 = ev_time();
         ev_now_update(l);
         first = last = ev_now(l);
-        t0 = ev_time();
-        while (ev_time() - t0 < 0.05)    /* 50 ms of back-to-back reads */
+        t0 = read_at = ev_time();
+        stopped = 0.;
+        while ((t = ev_time()) - t0 < 0.05) { /* 50 ms of back-to-back reads */
+            if (t - read_at > stopped) stopped = t - read_at;
+            read_at = t;
             last = clock_reading(l, last, &distinct, &backwards);
+        }
+        if (t - read_at > stopped) stopped = t - read_at;
         last = clock_reading(l, last, &distinct, &backwards); /* after the window closed */
         w1 = ev_time();
-    } while (distinct < 1000 && ++tries < 5);
+    } while (distinct < 1000 && made_again("50 ms of back-to-back reads, the longest time between two", &tries, 5, stopped, 0.001));
     OK(distinct >= 1000, "ev_now moves at least 1000 times in 50 ms of back-to-back reads: a clock finer than 50 us, not the system tick");
     OK(backwards == 0, "ev_now never steps back across back-to-back reads");
     OK(last - first >= 0.045 && last - first <= w1 - w0 + 0.005, "and the loop's clock measures the 50 ms the wall clock did, and no more than the wall clock spanned");

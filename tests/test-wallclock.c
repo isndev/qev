@@ -413,17 +413,22 @@ overrun_sleep_on(unsigned int flag, const char *backend) {
     ev_set_loop_release_cb(l, wc_on_release, 0);
     /* the release callback is this leg's witness that a pass made NO wait: seen to run first, on a wait of 1 ms */
     wc_released = -1.;
-    for (tries = 1; tries <= 3 && wc_released < 0.; ++tries) { /* again: a host slower than the 1 ms leaves no wait */
+    for (tries = 1; tries <= 3; ++tries) { /* again: a pass past its 1 ms, a host slower than that, leaves no wait */
+        double const from = monotonic();
         ev_now_update(l);
         ev_timer_init(&t, wc_timer_cb, 0.001, 0.);
         ev_timer_start(l, &t);
         ev_run(l, EVRUN_ONCE);
+        double const ran = monotonic() - from;
         ev_timer_stop(l, &t);
+        if (wc_released >= 0. || ran < 0.001)
+            break;
+        printf("  NOTE  %s: try %d of 3: no wait, the 1 ms timer due before it (%.4f s)\n", backend, tries, ran);
     }
     if (wc_released < 0.) {
         snprintf(name, sizeof name,
                  "%s: an io collect interval's sleep that overran the planned block: the loop's release callback runs as a "
-                 "wait begins (it did not in 3 tries: this leg cannot tell a pass that made no wait)",
+                 "wait begins (it did not: this leg cannot tell a pass that made no wait)",
                  backend);
         OK(0, name);
         ev_loop_destroy(l);

@@ -665,7 +665,11 @@ the wait goes through C<epoll_pwait2> and is honoured to the thread's
 timer slack (50 us by default, C<prctl (PR_SET_TIMERSLACK)>); the call
 is tried once at loop initialisation, and a loop it does not work for
 -- an older kernel, a seccomp filter that refuses it, whatever the
-errno -- keeps C<epoll_wait>. See C<EV_USE_EPOLL_PWAIT2>.
+errno -- keeps C<epoll_wait>. A filter that refuses the call once the
+loop is up sends the loop back to C<epoll_wait> and whole milliseconds
+at that wait; in the same way an io_uring or linux aio loop refused one
+of its own calls goes on as an epoll loop, and C<ev_backend> says so.
+See C<EV_USE_EPOLL_PWAIT2>.
 
 While stopping, setting and starting an I/O watcher in the same iteration
 will result in some caching, there is still a system call per such

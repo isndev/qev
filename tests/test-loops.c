@@ -2606,7 +2606,7 @@ static void test_clock_source(void) {
  * asked; refused, whatever the errno, the loop takes the path it has for a kernel without the call -- epoll_wait for
  * epoll_pwait2, the next backend asked for where one of io_uring's or linux aio's own calls is refused (io_uring_enter,
  * the timerfd_settime of io_uring's timerfd, io_submit, io_getevents: each asked once as the backend comes up, where
- * the first pass that met the refusal ended the process).
+ * the first pass that met the refusal ended the process). A filter put on once the loop is up: further down.
  * Each case is a process of its own, since a filter is never taken off: the filter, a loop, a readable pipe and a
  * 20 ms timer, blocking passes. Its control is the same process without the filter, and must get the backend the case
  * refuses a call of: where it does not, the case would pass by having refused nothing, and is a SKIP. */
@@ -2732,6 +2732,121 @@ static void test_refused_calls(void) {
             OK(r == 0, name);
         }
     }
+}
+
+/* ---- the same calls refused once the loop is up: a filter put on the process after its loop came up (QB-1284) ----
+ * A process that restricts itself once it has started -- its loop made, the call asked and working -- meets the
+ * refusal at a later pass: an errno the call does not have, which the loop took for fatal, as every failure of that
+ * call. The loop now goes on through the oldest path's calls: epoll_wait for epoll_pwait2, in whole milliseconds from
+ * there on; an epoll loop for io_uring (io_uring_enter, the timerfd_settime of its timerfd) and for linux aio
+ * (io_submit, io_getevents), every descriptor armed again. Where the filter refuses those too the loop ends as it did.
+ * Each case is a process of its own: a loop on the backend that makes the call, a readable pipe and a 5 ms timer
+ * through blocking passes, the calls working; then the filter; then six timers two milliseconds apart, which must
+ * fire in order, the pipe written again and a 20 ms timer, and the backend the loop is on. Its control is the same
+ * process without a filter, which must stay on the backend it began with. */
+static ev_timer rl_t[6];
+static int      rl_order[6], rl_fired;
+static void rl_cb(struct ev_loop *l, ev_timer *w, int r) {
+    (void)r;
+    if (rl_fired < 6) rl_order[rl_fired] = (int) (w - rl_t);
+    if (++rl_fired == 6) ev_break(l, EVBREAK_ALL);
+}
+/* Its exit code: 0 served before and after the filter, the timers in order, the loop on the backend expected after;
+   10 no filter can be put on here; 11 no loop; 12 another backend before the filter; 13 not served before it; 14 no
+   pipe; 15 the six timers did not all fire, or not in order; 16 the pipe or the timer not told after it; 17 another
+   backend after it. `quiet`: what the loop prints as it ends is not this suite's to show. */
+static void rl_child(int nr, int nr2, int error, unsigned of, unsigned then, int quiet) {
+    struct ev_loop *l; ev_timer t, wd; ev_io io; int p[2], i;
+    l = ev_loop_new(of | EVFLAG_NOENV);
+    if (!l) _exit(11);
+    if (ev_backend(l) != of) _exit(12);
+    if (pipe(p) != 0 || write(p[1], "x", 1) != 1) _exit(14);
+    ev_io_init(&io, rc_io_cb, p[0], EV_READ); ev_io_start(l, &io);
+    ev_timer_init(&t, rc_timer_cb, 0.005, 0.0); ev_timer_start(l, &t);
+    ev_timer_init(&wd, wd_cb, 2.0, 0.0); ev_timer_start(l, &wd);
+    ev_run(l, 0);
+    if (!rc_timer || !rc_io) _exit(13);
+    if (quiet) { int n = open("/dev/null", O_WRONLY); if (n >= 0) dup2(n, 2); }
+    if (error && !rc_filter(nr, nr2, error)) _exit(10);
+    for (i = 0; i < 6; ++i) { ev_timer_init(&rl_t[i], rl_cb, 0.002 * (i + 1), 0.0); ev_timer_start(l, &rl_t[i]); }
+    ev_run(l, 0);
+    if (rl_fired != 6) _exit(15);
+    for (i = 0; i < 6; ++i) if (rl_order[i] != i) _exit(15);
+    rc_timer = rc_io = 0;
+    if (write(p[1], "x", 1) != 1) _exit(14);
+    ev_timer_set(&t, 0.02, 0.0); ev_timer_start(l, &t);
+    ev_run(l, 0);
+    if (!rc_timer || !rc_io) _exit(16);
+    _exit(ev_backend(l) == then ? 0 : 17);
+}
+static int rl_run(int nr, int nr2, int error, unsigned of, unsigned then, int quiet) {
+    struct sigaction chld, old_chld;
+    int   status = 0;
+    pid_t pid, got;
+    memset(&chld, 0, sizeof chld);
+    chld.sa_handler = SIG_DFL;
+    sigemptyset(&chld.sa_mask);
+    sigaction(SIGCHLD, &chld, &old_chld);
+    pid = fork();
+    if (pid == 0) rl_child(nr, nr2, error, of, then, quiet);
+    if (pid < 0) { sigaction(SIGCHLD, &old_chld, NULL); return -1000; }
+    do got = waitpid(pid, &status, 0); while (got < 0 && errno == EINTR);
+    sigaction(SIGCHLD, &old_chld, NULL);
+    if (got != pid) return -1000;
+    return WIFSIGNALED(status) ? -WTERMSIG(status) : WEXITSTATUS(status);
+}
+static void test_late_refusals(void) {
+    static const struct { const char *call; int nr, nr2; unsigned of, then; const char *how; } rows[] = {
+#if EV_USE_EPOLL_PWAIT2 && defined(SYS_epoll_pwait2)
+        {"epoll_pwait2", SYS_epoll_pwait2, 0, EVBACKEND_EPOLL, EVBACKEND_EPOLL, "the epoll loop waits through epoll_wait"},
+#endif
+#if EV_USE_IOURING && EV_USE_EPOLL && defined(SYS_io_uring_enter)
+        {"io_uring_enter", SYS_io_uring_enter, 0, EVBACKEND_IOURING, EVBACKEND_EPOLL, "the io_uring loop goes on as an epoll loop"},
+        {"timerfd_settime", SYS_timerfd_settime, RC_TIMERFD_SETTIME64, EVBACKEND_IOURING, EVBACKEND_EPOLL, "the io_uring loop goes on as an epoll loop"},
+#endif
+#if EV_USE_LINUXAIO
+        {"io_submit", SYS_io_submit, 0, EVBACKEND_LINUXAIO, EVBACKEND_EPOLL, "the linux aio loop goes on as an epoll loop"},
+        {"io_getevents", SYS_io_getevents, 0, EVBACKEND_LINUXAIO, EVBACKEND_EPOLL, "the linux aio loop goes on as an epoll loop"},
+#endif
+        {NULL, 0, 0, 0, 0, NULL}};
+    static const struct { int error; const char *name; } errors[] = {{EPERM, "EPERM"}, {ENOSYS, "ENOSYS"}, {EACCES, "EACCES"}};
+    size_t i, e;
+    if (!rows[0].call) { SKIP("a call refused by a seccomp filter once the loop is up", "none of the calls is compiled in"); return; }
+    for (i = 0; rows[i].call; ++i) {
+        char name[360];
+        int  control = rl_run(0, 0, 0, rows[i].of, rows[i].of, 0);
+        for (e = 0; e < sizeof errors / sizeof errors[0]; ++e) {
+            int r;
+            snprintf(name, sizeof name, "%s refused %s by a seccomp filter put on once the loop is up: %s, six timers two milliseconds apart fire in order, its pipe is told and its 20 ms timer fires (QB-1284)",
+                     rows[i].call, errors[e].name, rows[i].how);
+            if (control != 0) {
+                char why[200];
+                snprintf(why, sizeof why, "without a filter the same process does not get, or does not keep, the backend that makes the call here (it ended %d)", control);
+                SKIP(name, why);
+                continue;
+            }
+            r = rl_run(rows[i].nr, rows[i].nr2, errors[e].error, rows[i].of, rows[i].then, 0);
+            if (r == 10) { SKIP(name, "no seccomp filter can be put on a process here"); continue; }
+            if (r != 0) printf("        its process ended %d (under 0: by that signal; 13 not served before the filter, 15 timers, 16 not told after it, 17 another backend after it)\n", r);
+            OK(r == 0, name);
+        }
+    }
+#if EV_USE_EPOLL_PWAIT2 && defined(SYS_epoll_pwait2) && defined(SYS_epoll_wait)
+    {
+        /* nothing older to wait through: the loop ends as it did, by its fatal error (SIGABRT) */
+        const char *name = "epoll_pwait2 and epoll_wait both refused EPERM by a seccomp filter put on once the loop is up: the loop ends as it did, its failed wait fatal (SIGABRT; QB-1284)";
+        int control = rl_run(0, 0, 0, EVBACKEND_EPOLL, EVBACKEND_EPOLL, 1), r;
+        if (control != 0) SKIP(name, "without a filter the same process does not get an epoll loop that serves here");
+        else {
+            r = rl_run(SYS_epoll_pwait2, SYS_epoll_wait, EPERM, EVBACKEND_EPOLL, EVBACKEND_EPOLL, 1);
+            if (r == 10) SKIP(name, "no seccomp filter can be put on a process here");
+            else {
+                if (r != -SIGABRT) printf("        its process ended %d\n", r);
+                OK(r == -SIGABRT, name);
+            }
+        }
+    }
+#endif
 }
 #endif
 
@@ -2890,6 +3005,7 @@ int main(void) {
 # ifdef QEV_TEST_SECCOMP
     on_own_thread_case(test_iouring_comes_up, "io_uring: a loop asked for it where the kernel gives it");
     test_refused_calls();
+    test_late_refusals();
 # else
     SKIP("a call refused by a seccomp filter", "the kernel's headers describe no seccomp filter here");
 # endif

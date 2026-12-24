@@ -107,8 +107,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   the loop believed it had the call, its first blocking wait failed, and a wait that fails ends the process
   (`(libev) epoll_wait: Operation not permitted`, then `abort()`) -- any program that waits, since v5.1.0. The call now
   serves only if it WORKED when the loop asked; refused, whatever the errno, the loop keeps `epoll_wait` and whole
-  milliseconds, as on a kernel without the call. A call that worked there and fails at a later wait is the error it
-  was: a filter put on a process after its loop came up is not covered.
+  milliseconds, as on a kernel without the call. A filter put on a process after its loop came up is the next
+  entry's.
   The same rule now holds wherever a loop counted on a call it had not seen work. The io_uring backend makes one
   `io_uring_enter` of nothing and disarms its timerfd once as it comes up, and the linux aio backend makes one
   `io_submit` and one `io_getevents` of nothing (asked again when a pending signal interrupts it): under a filter that
@@ -128,6 +128,36 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
   nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
 
+- **A seccomp filter put on a process once its loop is up no longer ends it (qb Huly QB-1284).** A process that
+  restricts itself after it has started -- its loop made, the calls asked and working -- met the refusal at a later
+  pass: an errno the call does not have, which the loop took for fatal as every failure of that call (`ev_syserr`,
+  then `abort()`); in v5.2.0 too. For each backend, a call the loop chose as it came up and that a filter refuses
+  later now leaves the loop serving its watchers through the oldest path's calls, where the filter lets those through:
+  `epoll_wait` for `epoll_pwait2`; an epoll loop for io_uring, when `io_uring_enter` or the `timerfd_settime` of its
+  timerfd is refused -- the ring and its timerfd released, an epoll set made, every descriptor armed again and the
+  count of active watchers kept, the road upstream libev takes for a ring that cannot grow --; an epoll loop for linux
+  aio, when `io_submit` or `io_getevents` is refused, on the epoll set it embeds. Where the filter refuses those calls
+  too -- `epoll_wait`, or the `epoll_create` an io_uring loop then needs -- the loop ends as it did in v5.2.0, by its
+  fatal error. After the fall-back from `epoll_pwait2` a blocking wait is asked for in whole milliseconds rounded up,
+  as on a kernel without the call: a timer under a millisecond away fires up to a millisecond late, never early. A
+  loop that became an epoll loop answers `EVBACKEND_EPOLL` to `ev_backend ()`. A child of `ev_loop_fork` that gets
+  no ring under the filter goes on as an epoll loop as well, and a loop embedded in another (`ev_embed`) is followed
+  by its embedder to its new descriptor. With `QB_EV_USE_TIMERFD`, a realtime timerfd refused its arming at a later
+  wake is given up, as one refused its first arming: the answer was not read, and the loop slept on a timerfd that
+  said nothing when the wall clock was set.
+  An errno the call does have is still the error it was, and the call is kept: `EBADF`, `EFAULT` and `EINVAL` of
+  `epoll_pwait2` and of `timerfd_settime`; those and `EAGAIN`, `EBADFD`, `EBADR`, `EBUSY`, `EEXIST`, `ENOMEM`, `ENXIO`,
+  `EOPNOTSUPP`, `EOWNERDEAD` and `ETIME` of `io_uring_enter`; `EFAULT` of `io_submit`, `EFAULT` and `EINVAL` of
+  `io_getevents`. A pass that is not refused costs no instruction more, on epoll and on io_uring.
+  Cases: `test-loops` puts a real filter on a process of its own once its loop has served -- each of the five calls,
+  with `EPERM`, `ENOSYS` and `EACCES`: six timers fire in order, a pipe is told, the loop is on the backend expected --
+  and one with `epoll_wait` refused too, which ends by `SIGABRT`; `test-linux-internals` makes the refusals at the
+  calls, after some that were let through: under a reify whose full submission ring is flushed, in a blocking pass's
+  own submission, with no epoll set to be made, across `ev_loop_fork`, in an embedded loop, with a watched descriptor
+  closed by a handler of that pass and its number taken by a socket before the change, with the loop ended between the
+  refusal and the change (its descriptors counted: none left), the descriptors held after the change counted beside
+  those of a loop born on epoll, and an errno of the call's own planted once for each backend.
+
 - **io_uring: a submission refused while completions overflowed is made again (qb Huly QB-1284).** Linux 5.6 to 5.12
   refuse a submission (`EBUSY` from `io_uring_enter`) while completions that found the completion queue full wait for
   room in it: the kernel brings them in only as the queue is read. The backend took every refusal but `EINTR` for
@@ -141,7 +171,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   refuse so, and `test-linux-internals` makes the refusal itself, at the system call: once and four times in one pass
   over 300 ready descriptors, with nothing to read (the error, once), in a blocking pass's own submission, and under
   the reify of a blocking pass that then reads a hundred cancelled polls. `test-loops`' passes over 300 ready
-  descriptors meet the kernel's own refusal on 5.6 to 5.12.
+  descriptors meet the kernel's own refusal on 5.6 to 5.12. No kernel of 5.6 to 5.12 has run either suite yet: the
+  recovery is proved against the refusal made here, on Linux 6.6.
 
 - **io_uring: a loop keeps its count of active watchers across `ev_loop_fork` (qb Huly QB-1284).** The backend is made
   again in the child, its deadline timerfd's watcher with it, and the reference the loop gives up for that watcher was

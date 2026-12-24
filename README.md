@@ -131,7 +131,7 @@ present and `linuxaio` only on request (`QB_EV_USE_LINUXAIO`, as libev keeps it 
 is auto-selected — see the FAQ. On Linux 5.11 or newer with glibc 2.35 the epoll backend
 blocks through `epoll_pwait2`, so a wait is honoured in nanoseconds, not whole milliseconds;
 where the call does not work — an older kernel, a seccomp filter that refuses it — the loop
-keeps `epoll_wait`.
+keeps `epoll_wait`, and goes back to it when a filter refuses the call once the loop is up.
 
 ## Using it
 

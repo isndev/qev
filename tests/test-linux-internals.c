@@ -89,9 +89,34 @@ qev_test_epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
 #define epoll_ctl qev_test_epoll_ctl
 /* and epoll_wait, for linux aio's embedded set: armed, the first wait that finds nothing writes a line
    to ew_write_fd -- a pseudo-terminal's master, its slave watched in that set -- as it returns */
+/* A seccomp filter put on the process once its loops are up, made here (Huly QB-1284): each kind of call below answers
+   its errno once that many calls of the kind were let through, and from then on -- a filter stays --, or once only: a
+   failure of the call's own. test-loops puts a real filter on a process of its own. */
+enum { LF_PWAIT2, LF_EPOLL_WAIT, LF_EPOLL_CREATE, LF_ENTER, LF_RING_TFD, LF_AIO_SUBMIT, LF_AIO_GETEVENTS, LF_KINDS };
+static int lf_errno[LF_KINDS], lf_after[LF_KINDS], lf_once[LF_KINDS], lf_seen[LF_KINDS], lf_given[LF_KINDS];
+static int lf_refuses(int kind) {
+    if (!lf_errno[kind] || lf_seen[kind]++ < lf_after[kind])
+        return 0;
+    ++lf_given[kind];
+    errno = lf_errno[kind];
+    if (lf_once[kind])
+        lf_errno[kind] = 0;
+    return 1;
+}
+static void lf_set(int kind, int error, int after, int once) {
+    lf_errno[kind] = error; lf_after[kind] = after; lf_once[kind] = once;
+    lf_seen[kind] = lf_given[kind] = 0;
+}
+static void lf_clear(void) { int k; for (k = 0; k < LF_KINDS; ++k) lf_errno[k] = 0; }
+static int  qev_test_epoll_create1(int flags) { return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create1(flags); }
+static int  qev_test_epoll_create(int size) { return lf_refuses(LF_EPOLL_CREATE) ? -1 : epoll_create(size); }
+#define epoll_create1 qev_test_epoll_create1
+#define epoll_create  qev_test_epoll_create
 static int ew_write_fd = -1;
 static int
 qev_test_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout) {
+    if (lf_refuses(LF_EPOLL_WAIT))
+        return -1;
     int const n = epoll_wait(epfd, events, maxevents, timeout);
     if (n == 0 && ew_write_fd >= 0) {
         int const master = ew_write_fd;
@@ -119,6 +144,8 @@ qev_test_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const
         }
     } else {
         ++pw_waits;
+        if (lf_refuses(LF_PWAIT2))
+            return -1;
         if (pw_wait_errno) {
             errno         = pw_wait_errno;
             pw_wait_errno = 0;
@@ -142,7 +169,8 @@ qev_test_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, 
             errno = tfs_errno;
             return -1;
         }
-    }
+    } else if (lf_refuses(LF_RING_TFD)) /* every other timerfd of ev.c is the io_uring backend's own */
+        return -1;
     return timerfd_settime(fd, flags, new_value, old_value);
 }
 #define timerfd_settime qev_test_timerfd_settime
@@ -170,6 +198,18 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
         errno = EINTR;
         return -1;
     }
+#endif
+#ifdef SYS_io_uring_enter
+    if (nr == SYS_io_uring_enter && lf_refuses(LF_ENTER))
+        return -1;
+#endif
+#ifdef SYS_io_submit
+    if (nr == SYS_io_submit && lf_refuses(LF_AIO_SUBMIT))
+        return -1;
+#endif
+#ifdef SYS_io_getevents
+    if (nr == SYS_io_getevents && lf_refuses(LF_AIO_GETEVENTS))
+        return -1;
 #endif
 #ifdef SYS_io_uring_enter
     if (nr == SYS_io_uring_enter && b > 0 && !(d & 1)) {
@@ -1700,7 +1740,8 @@ static int restart_after_kill(int still_refused, double *took) {
    there": a seccomp filter older than the call answers EPERM, or the errno it was written with, the loop believed it
    had the call, and its first blocking wait failed -- which ends the process. The call serves only if it WORKED at
    that question; refused, whatever the errno, the loop waits through epoll_wait in whole milliseconds. A call that
-   worked there and fails at a wait is the error it was. The same rule for the realtime timerfd, which a loop counted
+   worked there and fails at a wait with an errno of its own is the error it was; refused later, it is given up then
+   (the group after this one). The same rule for the realtime timerfd, which a loop counted
    on from timerfd_create on, its arming never read -- refused, the loop slept MAX_BLOCKTIME2 with nothing to wake it
    when the wall clock is set --, and for io_uring's ring, taken for a backend without asking whether the kernel keeps
    what overflows its completion queue (IORING_FEAT_NODROP: without it such a completion is dropped, and its watcher
@@ -2264,6 +2305,580 @@ static void refused_submission_group(void *p) {
         bz_end(l);
 }
 
+/* ---- a call refused once the loop is up (Huly QB-1284) ----
+   A seccomp filter put on a process after its loops came up refuses a call the loop chose as it came up, where the
+   call worked: epoll_pwait2, io_uring_enter or the timerfd_settime of io_uring's timerfd, linux aio's io_submit or
+   io_getevents, the realtime timerfd's arming. The call fails with an errno it does not have, the loop took that for
+   fatal, and the process ended at that pass. The loop now goes on through the oldest path's calls: epoll_wait for
+   epoll_pwait2 -- whole milliseconds from there on --, an epoll loop for io_uring and for linux aio, no timerfd for the
+   realtime one. When the filter refuses those too the loop ends as it did; and an errno the call does have is still
+   the error it was, the call kept. The refusals are made at the calls themselves (lf_set()), after some that were let
+   through. */
+#define LF_TIMERS 6
+static ev_timer lf_t[LF_TIMERS];
+static int      lf_order[LF_TIMERS], lf_fired;
+static void     lf_timer_cb(struct ev_loop *l, ev_timer *w, int r) {
+    (void) l; (void) r;
+    if (lf_fired < LF_TIMERS)
+        lf_order[lf_fired] = (int) (w - lf_t);
+    ++lf_fired;
+}
+/* six timers two milliseconds apart, then blocking passes for two seconds at most: whether each fired once, in order */
+static int lf_timers_in_order(struct ev_loop *l) {
+    ev_tstamp began;
+    int       i;
+    ev_now_update(l);
+    lf_fired = 0;
+    for (i = 0; i < LF_TIMERS; ++i) {
+        ev_timer_init(&lf_t[i], lf_timer_cb, 0.002 * (i + 1), 0.);
+        ev_timer_start(l, &lf_t[i]);
+    }
+    for (began = ev_time(); lf_fired < LF_TIMERS && ev_time() - began < 2.;)
+        ev_run(l, EVRUN_ONCE);
+    for (i = 0; i < LF_TIMERS; ++i) {
+        ev_timer_stop(l, &lf_t[i]);
+        if (lf_fired != LF_TIMERS || lf_order[i] != i)
+            return 0;
+    }
+    return 1;
+}
+/* a fresh loop on that backend alone, one pass made, errors counted, nothing refused; 0 when the host gives none */
+static struct ev_loop *lf_loop(unsigned backend) {
+    struct ev_loop *l = ev_loop_new(backend | EVFLAG_NOENV);
+    lf_clear();
+    bz_n = 0;
+    if (l) {
+        ev_run(l, EVRUN_NOWAIT);
+        ev_set_syserr_cb(bz_syserr_cb);
+        rq_syserrs = 0; rq_syserr_last = ""; bz_syserr_errno = 0;
+    }
+    return l;
+}
+static void lf_end(struct ev_loop *l) {
+    ev_set_syserr_cb(0);
+    lf_clear();
+    if (l)
+        bz_end(l);
+}
+/* one byte on that pipe, then blocking passes for a quarter of a second at most, a half-second timer beside them:
+   how long until its watcher was told once more; -1 when it was not */
+static ev_tstamp lf_told_within(struct ev_loop *l, int pipe_no) {
+    ev_timer        t;
+    ev_tstamp const began = ev_time();
+    int const       hits  = bz_hits[pipe_no];
+    ev_tstamp       took  = -1.;
+    if (write(bz_fds[pipe_no][1], "x", 1) != 1)
+        return -1.;
+    ev_now_update(l);
+    ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
+    while (ev_time() - began < 0.25) {
+        ev_run(l, EVRUN_ONCE);
+        if (bz_hits[pipe_no] > hits) {
+            took = ev_time() - began;
+            break;
+        }
+    }
+    ev_timer_stop(l, &t);
+    return took;
+}
+static const struct { int error; const char *name; } lf_filters[] = {{EPERM, "EPERM"}, {ENOSYS, "ENOSYS"}};
+/* the descriptors this process has open (the one that lists them among them, each time) */
+#include <dirent.h>
+#include <sys/socket.h>
+static int lf_open_fds(void) {
+    DIR           *d = opendir("/proc/self/fd");
+    struct dirent *e;
+    int            n = 0;
+    if (!d)
+        return -1;
+    while ((e = readdir(d)))
+        if (e->d_name[0] != '.')
+            ++n;
+    closedir(d);
+    return n;
+}
+/* A handler of the pass that met the refusal closes a descriptor the loop watches, and a socket takes its number,
+   watched by another watcher, before the backend's next poll: what the old watcher was told since its descriptor was
+   closed, and what the new one is told. */
+static struct {
+    ev_io old_w, new_w;
+    int   old_fd, sv[2], old_hits, old_hits_at_close, new_calls, new_hits, done;
+} lr;
+static void lr_old_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) w; (void) r; ++lr.old_hits; }
+static void lr_new_cb(struct ev_loop *l, ev_io *w, int r) {
+    char c;
+    (void) l; (void) r;
+    ++lr.new_calls;
+    if (recv(w->fd, &c, 1, MSG_DONTWAIT) == 1)
+        ++lr.new_hits;
+}
+static void lr_trigger_cb(struct ev_loop *l, ev_io *w, int r) {
+    char c;
+    (void) r;
+    if (read(w->fd, &c, 1) != 1 || lr.done)
+        return;
+    lr.done = 1;
+    ev_io_stop(l, &lr.old_w);
+    lr.old_hits_at_close = lr.old_hits;
+    close(lr.old_fd);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, lr.sv) != 0) {
+        lr.sv[0] = lr.sv[1] = -1;
+        return;
+    }
+    ev_io_init(&lr.new_w, lr_new_cb, lr.sv[0], EV_READ);
+    ev_io_start(l, &lr.new_w);
+}
+static void late_refusal_group(void *p) {
+    int *const      expected = (int *) p;
+    struct ev_loop *l;
+    char            name[560];
+    size_t          f;
+    int             ok, in_order, i;
+    ev_tstamp       took;
+
+#if EV_USE_EPOLL_PWAIT2
+    if (!host_gives_epoll_pwait2())
+        SKIP("epoll_pwait2 refused once the loop is up", "the kernel has no epoll_pwait2 (Linux < 5.11), or a filter refuses it here");
+    else {
+        *expected += 3;
+        for (f = 0; f < sizeof lf_filters / sizeof lf_filters[0]; ++f) {
+            int good = 0;
+            l  = lf_loop(EVBACKEND_EPOLL);
+            ok = l && l->epoll_have_pwait2 == 1 && bz_watch(l, 2, 0);
+            in_order = 0; took = -1.;
+            if (ok) {
+                /* three waits through the call first, counted: a blocking pass over a 1 ms timer makes one at least */
+                pw_waits = 0;
+                for (i = 0; i < 50 && pw_waits < 3; ++i) {
+                    ev_timer t;
+                    ev_now_update(l);
+                    ev_timer_init(&t, rq_tick_cb, 0.001, 0.); ev_timer_start(l, &t);
+                    ev_run(l, EVRUN_ONCE);
+                    ev_timer_stop(l, &t);
+                }
+                good = pw_waits;
+                lf_set(LF_PWAIT2, lf_filters[f].error, 0, 0);
+                in_order = lf_timers_in_order(l);
+                took     = lf_told_within(l, 0);
+            }
+            snprintf(name, sizeof name, "epoll_pwait2 refused %s after %d waits through it: the loop gives the call up (%d) for epoll_wait and its millisecond (minimum wait %g s), having asked it once more (%d times in all) and been refused %d -- never again --; six timers two milliseconds apart fire in order (%d), a pipe written then is told (in %.3f s, the quiet one %d time(s)), no error (%d; QB-1284)",
+                     lf_filters[f].name, good, l ? l->epoll_have_pwait2 : -1, l ? (double) l->backend_mintime : 0., pw_waits, lf_given[LF_PWAIT2], in_order, took, ok ? bz_hits[1] : -1, rq_syserrs);
+            OK(ok && l->epoll_have_pwait2 == 0 && l->backend_mintime == 1e-3 && good >= 3 && pw_waits == good + 1 && lf_given[LF_PWAIT2] == 1 && in_order && took >= 0. && bz_hits[1] == 0 && rq_syserrs == 0, name);
+            lf_end(l);
+        }
+        /* epoll_wait refused as well: nothing older to wait through, and the loop ends as it did -- the error */
+        l  = lf_loop(EVBACKEND_EPOLL);
+        ok = l && l->epoll_have_pwait2 == 1;
+        if (ok) {
+            ev_timer t;
+            lf_set(LF_PWAIT2, EPERM, 0, 0);
+            lf_set(LF_EPOLL_WAIT, EPERM, 0, 0);
+            ev_now_update(l);
+            ev_timer_init(&t, rq_tick_cb, 0.005, 0.); ev_timer_start(l, &t);
+            ev_run(l, EVRUN_ONCE);
+            ev_timer_stop(l, &t);
+        }
+        snprintf(name, sizeof name, "epoll_pwait2 and epoll_wait both refused EPERM once the loop is up: nothing older to wait through, the wait is the error it was (ev_syserr %d time(s), \"%s\", errno %d; QB-1284)",
+                 rq_syserrs, rq_syserr_last, bz_syserr_errno);
+        OK(ok && rq_syserrs == 1 && !strcmp(rq_syserr_last, "(libev) epoll_wait") && bz_syserr_errno == EPERM, name);
+        lf_end(l);
+    }
+#else
+    SKIP("epoll_pwait2 refused once the loop is up", "epoll_pwait2 is not compiled in: this libc does not declare it (glibc < 2.35)");
+#endif
+
+#if EV_USE_IOURING && EV_USE_EPOLL
+    if (!host_gives_iouring())
+        SKIP("io_uring refused one of its calls once the loop is up", "the kernel, or a filter, gives no ring here");
+    else {
+        *expected += 13;
+        /* io_uring_enter, then the timerfd's arming, refused in the passes of a quiet loop over six timers */
+        for (f = 0; f < 3; ++f) {
+            int const       kind   = f < 2 ? LF_ENTER : LF_RING_TFD;
+            int const       error  = f < 2 ? lf_filters[f].error : EPERM;
+            const char     *what   = f < 2 ? "io_uring_enter" : "the timerfd_settime of io_uring's timerfd";
+            uintptr_t       ring   = 0;
+            int             active = -1, after = -2, ring_fd = -2, tfd = -2;
+            unsigned        back   = 0;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && bz_watch(l, 3, 0);
+            in_order = 0; took = -1.;
+            if (ok) {
+                ev_run(l, EVRUN_NOWAIT);
+                ring   = l->backend_fd;
+                active = l->activecnt;
+                /* which pass makes the third call is the kernel's timing: six timers and a pipe while the calls may
+                   still pass, then -- the next call refused at the latest -- six timers and the pipe again, and four
+                   passes for a refusal the last of them noted to be carried out */
+                lf_set(kind, error, 2, 0);
+                in_order = lf_timers_in_order(l);
+                took     = lf_told_within(l, 0);
+                lf_after[kind] = 0;
+                in_order = lf_timers_in_order(l) && in_order;
+                if (took >= 0.) {
+                    ev_tstamp const more = lf_told_within(l, 0);
+                    took = more < 0. ? -1. : more > took ? more : took;
+                }
+                for (i = 0; i < 4; ++i)
+                    ev_run(l, EVRUN_NOWAIT);
+                after = l->activecnt; back = ev_backend(l); ring_fd = l->iouring_fd; tfd = l->iouring_tfd;
+            }
+            snprintf(name, sizeof name, "%s refused %s after two calls: the loop goes on as an epoll loop (backend %u, the ring's descriptor %d and its timerfd %d released, another backend descriptor: %d), its count of active watchers kept (%d, %d); six timers two milliseconds apart fire in order, twice (%d), a pipe written after each six is told (the slower in %.3f s, the quiet ones %d time(s)), refused %d time(s), no error (%d; QB-1284)",
+                     what, error == EPERM ? "EPERM" : "ENOSYS", back, ring_fd, tfd, ok && l->backend_fd != ring, active, after, in_order, took, ok ? bz_hits[1] + bz_hits[2] : -1, lf_given[kind], rq_syserrs);
+            OK(ok && back == EVBACKEND_EPOLL && ring_fd == -1 && tfd == -1 && l->backend_fd != ring && active == after && in_order && took >= 0. && bz_hits[1] + bz_hits[2] == 0 && lf_given[kind] >= 1 && rq_syserrs == 0, name);
+            lf_end(l);
+        }
+        /* under a reify: seventy ready descriptors started at once fill the submission ring, and its flush is refused.
+           A descriptor epoll refuses -- /dev/null has no poll of its own -- is armed in the ring before that. */
+        {
+            ev_io     dn;
+            ev_timer  t;
+            int const dn_fd = open("/dev/null", O_RDONLY);
+            int       dn_hits = 0, dn_before = -1, active = -1, after = -2;
+            ev_tstamp began;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && dn_fd >= 0;
+            took = -1.;
+            if (ok) {
+                ev_io_init(&dn, bz_cb, dn_fd, EV_READ);
+                dn.data = &dn_hits;
+                ev_io_start(l, &dn);
+                ev_run(l, EVRUN_NOWAIT);
+                ev_run(l, EVRUN_NOWAIT);
+                dn_before = dn_hits;
+                lf_set(LF_ENTER, EPERM, 0, 0);
+                ok     = bz_watch(l, 70, 1);
+                active = l->activecnt;
+                ev_now_update(l);
+                ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
+                rq_ticks = 0;
+                began    = ev_time();
+                for (i = 0; i < 3; ++i)
+                    ev_run(l, EVRUN_ONCE);
+                took = ev_time() - began;
+                ev_timer_stop(l, &t);
+                after = l->activecnt;
+                ev_io_stop(l, &dn);
+            }
+            snprintf(name, sizeof name, "io_uring_enter refused EPERM under the reify that arms seventy ready descriptors -- its full submission ring's flush --: the pass that follows does not wait (three passes in %.3f s of a 0.5 s timer, fired %d time(s)), the loop is an epoll loop (backend %u), every one of the seventy is told (the least told: %d), and so is a descriptor epoll refuses, armed in the ring before (/dev/null: %d time(s) before, %d after); active watchers %d, %d; no error (%d; QB-1284)",
+                     took, rq_ticks, l ? ev_backend(l) : 0, ok ? bz_least(0, 70) : -1, dn_before, dn_hits - dn_before, active, after, rq_syserrs);
+            OK(ok && took >= 0. && took < 0.25 && rq_ticks == 0 && ev_backend(l) == EVBACKEND_EPOLL && bz_least(0, 70) >= 1 && dn_before >= 1 && dn_hits > dn_before && active == after && rq_syserrs == 0, name);
+            lf_end(l);
+            if (dn_fd >= 0)
+                close(dn_fd);
+        }
+        /* in a blocking pass's own submission: eight quiet descriptors, nothing to wake the pass but its timer */
+        {
+            ev_timer  t;
+            ev_tstamp began, first = -1.;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && bz_watch(l, 8, 0);
+            took = -1.;
+            if (ok) {
+                lf_set(LF_ENTER, ENOSYS, 0, 0);
+                ev_now_update(l);
+                ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
+                rq_ticks = 0;
+                began    = ev_time();
+                ev_run(l, EVRUN_ONCE); /* refused: polls the ring once and ends */
+                ev_run(l, EVRUN_ONCE); /* the change: no wait */
+                first = ev_time() - began;
+                ev_timer_stop(l, &t);
+                took = lf_told_within(l, 5);
+            }
+            snprintf(name, sizeof name, "io_uring_enter refused ENOSYS in a blocking pass's own submission, eight quiet descriptors: that pass and the next end without sleeping (%.3f s of a 0.5 s timer, fired %d time(s)), the loop is an epoll loop (backend %u), and a pipe written then is told (in %.3f s), no error (%d; QB-1284)",
+                     first, rq_ticks, l ? ev_backend(l) : 0, took, rq_syserrs);
+            OK(ok && first >= 0. && first < 0.25 && rq_ticks == 0 && ev_backend(l) == EVBACKEND_EPOLL && took >= 0. && rq_syserrs == 0, name);
+            lf_end(l);
+        }
+        /* an errno the call has is the error it was, the backend kept: EBADF from io_uring_enter, EINVAL from the
+           timerfd's arming, once each */
+        for (f = 0; f < 2; ++f) {
+            ev_timer t;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && bz_watch(l, 1, 0);
+            if (ok) {
+                lf_set(f ? LF_RING_TFD : LF_ENTER, f ? EINVAL : EBADF, 0, 1);
+                ev_now_update(l);
+                ev_timer_init(&t, rq_tick_cb, 0.005, 0.); ev_timer_start(l, &t);
+                ev_run(l, EVRUN_ONCE);
+                ev_timer_stop(l, &t);
+            }
+            snprintf(name, sizeof name, "%s: an error as it was (ev_syserr %d time(s), \"%s\", errno %d), and the loop is an io_uring loop still (backend %u, its poll %s; QB-1284)",
+                     f ? "the arming of io_uring's timerfd fails EINVAL once, an errno timerfd_settime has" : "io_uring_enter fails EBADF once, an errno the call has", rq_syserrs, rq_syserr_last,
+                     bz_syserr_errno, l ? ev_backend(l) : 0, l && l->backend_poll == iouring_poll ? "its own" : "another");
+            OK(ok && rq_syserrs == 1 && !strcmp(rq_syserr_last, f ? "(libev) io_uring timerfd_settime" : "(libev) io_uring_enter (submit)") && bz_syserr_errno == (f ? EINVAL : EBADF)
+                   && ev_backend(l) == EVBACKEND_IOURING && l->backend_poll == iouring_poll, name);
+            lf_end(l);
+        }
+        /* no epoll set to go on with: the loop ends as it did, the error at every pass, and is still the ring's --
+           until the set can be made */
+        {
+            uintptr_t ring = 0;
+            int       first = -1, second = -1, same_fd = 0;
+            unsigned  back = 0;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && bz_watch(l, 1, 0);
+            took = -1.;
+            if (ok) {
+                ring = l->backend_fd;
+                lf_set(LF_ENTER, EPERM, 0, 0);
+                lf_set(LF_EPOLL_CREATE, EPERM, 0, 0);
+                ev_run(l, EVRUN_NOWAIT); /* refused */
+                ev_run(l, EVRUN_NOWAIT); /* no epoll set: the error */
+                first = rq_syserrs;
+                ev_run(l, EVRUN_NOWAIT); /* and again */
+                second  = rq_syserrs;
+                back    = ev_backend(l);
+                same_fd = l->backend_fd == ring;
+                lf_errno[LF_EPOLL_CREATE] = 0;
+                took = lf_told_within(l, 0);
+            }
+            snprintf(name, sizeof name, "io_uring_enter refused EPERM and no epoll set to be made (epoll_create refused EPERM): the loop ends as it did, the error at each pass (%d, then %d; \"%s\", errno %d), an io_uring loop still (backend %u, its descriptor kept: %d); once a set can be made it goes on as an epoll loop (backend %u) and a pipe written is told (in %.3f s; QB-1284)",
+                     first, second, rq_syserr_last, bz_syserr_errno, back, same_fd, l ? ev_backend(l) : 0, took);
+            OK(ok && first == 1 && second == 2 && !strcmp(rq_syserr_last, "(libev) io_uring refused, and no epoll set to go on with") && bz_syserr_errno == EPERM && back == EVBACKEND_IOURING && same_fd
+                   && ev_backend(l) == EVBACKEND_EPOLL && took >= 0. && rq_syserrs == 2, name);
+            lf_end(l);
+        }
+        /* a fork under the filter: the child's loop gets no ring -- its questions are refused -- and goes on as epoll */
+        {
+            int active = -1, after = -2;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && bz_watch(l, 2, 0);
+            took = -1.;
+            if (ok) {
+                ev_run(l, EVRUN_NOWAIT);
+                active = l->activecnt;
+                lf_set(LF_ENTER, EPERM, 0, 0);
+                ev_loop_fork(l);
+                took  = lf_told_within(l, 1);
+                after = l->activecnt;
+            }
+            snprintf(name, sizeof name, "ev_loop_fork under a filter that refuses io_uring_enter: no ring comes up again, the loop goes on as an epoll loop (backend %u, the ring's descriptor %d), its count of active watchers kept (%d, %d), a pipe written is told (in %.3f s, the quiet one %d time(s)), no error (%d; QB-1284)",
+                     l ? ev_backend(l) : 0, l ? l->iouring_fd : -2, active, after, took, ok ? bz_hits[0] : -1, rq_syserrs);
+            OK(ok && ev_backend(l) == EVBACKEND_EPOLL && l->iouring_fd == -1 && active == after && took >= 0. && bz_hits[0] == 0 && rq_syserrs == 0, name);
+            lf_end(l);
+        }
+        /* a descriptor closed by a handler of the pass that met the refusal, its number taken by a socket before the
+           backend's next poll: the old pipe, a byte in it still, is told to nobody; the socket is told when written */
+        {
+            ev_io trig, more;
+            int   a[2] = {-1, -1}, q[2] = {-1, -1}, x[2] = {-1, -1}, more_hits = 0, noted = 0, reused = 0, quiet = -1;
+            memset(&lr, 0, sizeof lr);
+            lr.sv[0] = lr.sv[1] = -1;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && pipe(a) == 0 && pipe(q) == 0 && pipe(x) == 0;
+            if (ok) {
+                lr.old_fd = a[0];
+                ev_io_init(&lr.old_w, lr_old_cb, a[0], EV_READ); ev_io_start(l, &lr.old_w);
+                ev_io_init(&trig, lr_trigger_cb, q[0], EV_READ); ev_io_start(l, &trig);
+                ev_run(l, EVRUN_NOWAIT); /* both armed in the ring */
+                lf_set(LF_ENTER, EPERM, 0, 0);
+                ev_io_init(&more, bz_cb, x[0], EV_READ); /* a third descriptor to arm: the submission that is refused */
+                more.data = &more_hits;
+                ev_io_start(l, &more);
+                ok = write(a[1], "x", 1) == 1 && write(q[1], "x", 1) == 1;
+                ev_run(l, EVRUN_NOWAIT); /* refused, noted; the trigger's handler closes a[0], a socket takes its number */
+                noted  = l->backend_poll == iouring_poll_refused;
+                reused = lr.sv[0] == a[0];
+                for (i = 0; i < 3; ++i)
+                    ev_run(l, EVRUN_NOWAIT); /* the change, the set filled */
+                quiet = lr.new_calls;
+                ok    = ok && lr.sv[1] >= 0 && write(lr.sv[1], "y", 1) == 1;
+                for (i = 0; i < 3; ++i)
+                    ev_run(l, EVRUN_NOWAIT);
+                ev_io_stop(l, &trig); ev_io_stop(l, &more); ev_io_stop(l, &lr.new_w);
+            }
+            snprintf(name, sizeof name, "io_uring_enter refused EPERM in a pass one of whose handlers closes a watched descriptor, a socket taking its number before the backend's next poll (noted %d, the number taken again %d): the loop goes on as an epoll loop (backend %u), the socket's watcher is told nothing of the old pipe's byte (%d call(s) before the socket is written) and told once it is written (%d), the old watcher never again (%d time(s) at the close, %d after), no error (%d; QB-1284)",
+                     noted, reused, l ? ev_backend(l) : 0, quiet, lr.new_hits, lr.old_hits_at_close, lr.old_hits, rq_syserrs);
+            OK(ok && noted && reused && ev_backend(l) == EVBACKEND_EPOLL && quiet == 0 && lr.new_hits == 1 && lr.old_hits == lr.old_hits_at_close && rq_syserrs == 0, name);
+            lf_end(l);
+            for (i = 0; i < 2; ++i) {
+                if (i && a[i] >= 0) close(a[i]); /* a[0] was closed by the handler */
+                if (q[i] >= 0) close(q[i]);
+                if (x[i] >= 0) close(x[i]);
+                if (lr.sv[i] >= 0) close(lr.sv[i]);
+            }
+            if (!lr.done && a[0] >= 0)
+                close(a[0]);
+        }
+        /* the loop ended between the refusal and the poll that makes the change: its descriptors counted. Then the
+           descriptors a loop holds after the change, beside those of a loop born on epoll. */
+        {
+            ev_io w;
+            int   a[2] = {-1, -1}, hits = 0, before = -1, noted = 0, held = -1, left = -1, born = -1, road = -1, left2 = -1;
+            unsigned back = 0;
+            ok = pipe(a) == 0;
+            if (ok) {
+                before = lf_open_fds();
+                l      = lf_loop(EVBACKEND_IOURING);
+                ok     = l != 0;
+            } else
+                l = 0;
+            if (ok) {
+                ev_io_init(&w, bz_cb, a[0], EV_READ);
+                w.data = &hits;
+                ev_io_start(l, &w);
+                lf_set(LF_ENTER, EPERM, 0, 0);
+                ev_run(l, EVRUN_NOWAIT); /* its poll's submission refused: noted, and no pass more */
+                noted = l->backend_poll == iouring_poll_refused;
+                held  = lf_open_fds() - before;
+                ev_io_stop(l, &w);
+            }
+            lf_end(l);
+            left = lf_open_fds() - before;
+            snprintf(name, sizeof name, "an io_uring loop ended between the refusal and the poll that would make it an epoll loop (noted %d): it held its ring and its timerfd (%d descriptors), no epoll set yet, and ev_loop_destroy leaves none (%d; QB-1284)",
+                     noted, held, left);
+            OK(ok && noted && held == 2 && left == 0, name);
+
+            l = ok ? lf_loop(EVBACKEND_EPOLL) : 0;
+            if (l) {
+                ev_io_init(&w, bz_cb, a[0], EV_READ);
+                w.data = &hits;
+                ev_io_start(l, &w);
+                for (i = 0; i < 3; ++i)
+                    ev_run(l, EVRUN_NOWAIT);
+                born = lf_open_fds() - before;
+                ev_io_stop(l, &w);
+            }
+            lf_end(l);
+            l = ok ? lf_loop(EVBACKEND_IOURING) : 0;
+            if (l) {
+                ev_io_init(&w, bz_cb, a[0], EV_READ);
+                w.data = &hits;
+                ev_io_start(l, &w);
+                lf_set(LF_ENTER, EPERM, 0, 0);
+                for (i = 0; i < 3; ++i)
+                    ev_run(l, EVRUN_NOWAIT);
+                back = ev_backend(l);
+                road = lf_open_fds() - before;
+                ev_io_stop(l, &w);
+            }
+            lf_end(l);
+            left2 = lf_open_fds() - before;
+            snprintf(name, sizeof name, "an io_uring loop that became an epoll loop (backend %u) holds as many descriptors as a loop born on epoll (%d and %d), and ev_loop_destroy leaves none (%d; QB-1284)",
+                     back, road, born, left2);
+            OK(ok && back == EVBACKEND_EPOLL && born >= 1 && road == born && left2 == 0, name);
+            if (a[0] >= 0) close(a[0]);
+            if (a[1] >= 0) close(a[1]);
+        }
+        /* embedded in an epoll loop: the embedder watches the ring's descriptor, and moves to the epoll set's */
+        {
+            struct ev_loop *outer = ev_loop_new(EVBACKEND_EPOLL | EVFLAG_NOENV);
+            ev_embed        emb;
+            ev_tstamp       again = -1.;
+            int             moved = 0;
+            l  = lf_loop(EVBACKEND_IOURING);
+            ok = l && outer && bz_watch(l, 2, 0);
+            took = -1.;
+            if (ok) {
+                ev_embed_init(&emb, 0, l);
+                ev_embed_start(outer, &emb);
+                ev_run(outer, EVRUN_NOWAIT);
+                lf_set(LF_ENTER, EPERM, 0, 0);
+                took  = lf_told_within(outer, 0); /* through the ring: the poll armed before; its re-arming is refused */
+                again = lf_told_within(outer, 0); /* through the epoll set, and the embedder's moved watcher */
+                moved = emb.io.fd == (int) (uintptr_t) l->backend_fd;
+                ev_embed_stop(outer, &emb);
+            }
+            snprintf(name, sizeof name, "io_uring_enter refused EPERM in a loop embedded in another: the embedded loop goes on as an epoll loop (backend %u), its embedder's watcher moves to the epoll set's descriptor (%d), and a pipe of the embedded loop is told through the embedder's passes, before (in %.3f s) and after (in %.3f s), no error (%d; QB-1284)",
+                     l ? ev_backend(l) : 0, moved, took, again, rq_syserrs);
+            OK(ok && ev_backend(l) == EVBACKEND_EPOLL && moved && took >= 0. && again >= 0. && rq_syserrs == 0, name);
+            lf_end(l);
+            if (outer)
+                ev_loop_destroy(outer);
+        }
+    }
+#else
+    SKIP("io_uring refused one of its calls once the loop is up", "io_uring, or epoll, is not compiled in");
+#endif
+
+#if EV_USE_LINUXAIO && !defined(ev_syscall)
+    if (!aio_offered())
+        SKIP("linux aio refused one of its calls once the loop is up", "the kernel is older than 4.19, or refuses io_setup a loop's fifteen events");
+    else {
+        *expected += 3;
+        for (f = 0; f < 2; ++f) {
+            int const kind   = f ? LF_AIO_GETEVENTS : LF_AIO_SUBMIT;
+            int       active = -1, after = -2;
+            l  = lf_loop(EVBACKEND_LINUXAIO);
+            ok = l && ev_backend(l) == EVBACKEND_LINUXAIO && bz_watch(l, 3, 0);
+            in_order = 0; took = -1.;
+            if (ok) {
+                ev_run(l, EVRUN_NOWAIT);
+                active = l->activecnt;
+                /* io_getevents is made at every blocking pass; io_submit when a descriptor told is armed again: the
+                   first of the three writes below is let through, the second refused */
+                lf_set(kind, lf_filters[f].error, f ? 2 : 1, 0);
+                in_order = lf_timers_in_order(l);
+                took     = lf_told_within(l, 0);
+                for (i = 0; i < 2; ++i) {
+                    ev_tstamp const more = lf_told_within(l, 0);
+                    if (more < 0. || took < 0.)
+                        took = -1.;
+                    else if (more > took)
+                        took = more;
+                }
+                after = l->activecnt;
+            }
+            snprintf(name, sizeof name, "linux aio's %s refused %s after %s: the loop goes on as an epoll loop (backend %u), its count of active watchers kept (%d, %d); six timers two milliseconds apart fire in order (%d), a pipe written three times is told each time (the slowest in %.3f s, the quiet ones %d time(s)), refused %d time(s), no error (%d; QB-1284)",
+                     f ? "io_getevents" : "io_submit", lf_filters[f].name, f ? "two calls" : "one call", l ? ev_backend(l) : 0, active, after, in_order, took, ok ? bz_hits[1] + bz_hits[2] : -1, lf_given[kind], rq_syserrs);
+            OK(ok && ev_backend(l) == EVBACKEND_EPOLL && active == after && in_order && took >= 0. && bz_hits[1] + bz_hits[2] == 0 && lf_given[kind] == 1 && rq_syserrs == 0, name);
+            lf_end(l);
+        }
+        {
+            ev_timer t;
+            l  = lf_loop(EVBACKEND_LINUXAIO);
+            ok = l && ev_backend(l) == EVBACKEND_LINUXAIO && bz_watch(l, 1, 0);
+            if (ok) {
+                lf_set(LF_AIO_GETEVENTS, EFAULT, 0, 1);
+                ev_now_update(l);
+                ev_timer_init(&t, rq_tick_cb, 0.005, 0.); ev_timer_start(l, &t);
+                ev_run(l, EVRUN_ONCE);
+                ev_timer_stop(l, &t);
+            }
+            snprintf(name, sizeof name, "linux aio's io_getevents fails EFAULT once, an errno the call has: an error as it was (ev_syserr %d time(s), \"%s\", errno %d), and the loop is a linux aio loop still (backend %u; QB-1284)",
+                     rq_syserrs, rq_syserr_last, bz_syserr_errno, l ? ev_backend(l) : 0);
+            OK(ok && rq_syserrs == 1 && !strcmp(rq_syserr_last, "(libev) linuxaio io_getevents") && bz_syserr_errno == EFAULT && ev_backend(l) == EVBACKEND_LINUXAIO, name);
+            lf_end(l);
+        }
+    }
+#else
+    SKIP("linux aio refused one of its calls once the loop is up", EV_USE_LINUXAIO ? "ev.c makes linux aio's calls through its own asm block in this build: the wrapper does not see them" : "linux aio is not compiled in");
+#endif
+
+    /* the realtime timerfd: its arming refused at a wake, the loop up and counting on it */
+    if ((env_flags() & EVFLAG_NOTIMERFD) || !host_makes_timerfd())
+        SKIP("the realtime timerfd refused its arming once the loop is up", "LIBEV_FLAGS declines the timerfd, or the host makes none");
+    else {
+        ev_periodic per;
+        int         before = -3, fd = -3, active = -1, cnt = -1, cnt_after = -2;
+        *expected += 1;
+        rq_waittime = -1.;
+        l           = ev_loop_new(EVBACKEND_EPOLL | EVFLAG_NOENV);
+        if (l) {
+            ev_periodic_init(&per, per_cb, ev_now(l) + 3600., 0., 0);
+            ev_periodic_start(l, &per);
+            before    = l->timerfd;
+            cnt       = l->activecnt;
+            tfs_errno = EPERM;
+            ev_feed_event(l, &l->timerfd_w, EV_CUSTOM); /* a wake: the wall clock set, or its own deadline */
+            ev_run(l, EVRUN_NOWAIT);
+            tfs_errno       = 0;
+            fd              = l->timerfd;
+            active          = ev_is_active(&l->timerfd_w);
+            cnt_after       = l->activecnt;
+            l->backend_poll = rq_record_poll;
+            ev_run(l, EVRUN_ONCE);
+            ev_periodic_stop(l, &per);
+            ev_loop_destroy(l);
+        }
+        snprintf(name, sizeof name, "the realtime timerfd armed as the loop came up (descriptor %d) and refused its arming EPERM at a later wake: the loop has none from there on (its descriptor %d, its watcher active %d, active watchers %d then %d), and a blocking pass over a periodic an hour away asks its backend for %.3f s (QB-1284)",
+                 before, fd, active, cnt, cnt_after, rq_waittime);
+        OK(before >= 0 && fd == -1 && active == 0 && cnt == cnt_after && rq_waittime > 0. && rq_waittime <= MAX_BLOCKTIME, name);
+    }
+}
+
 /* The groups whose loops are made with ev_loop_new(EVFLAG_AUTO) -- io_uring loops under LIBEV_FLAGS=128 --: the
    environment's probe, the timerfd's two groups and inotify's, run on a thread of their own (on_own_thread). */
 static void auto_loop_groups(void *p) {
@@ -2390,6 +3005,7 @@ int main(void) {
     on_own_thread(refused_calls_group, &expected, "the calls a loop asks once before it counts on them");
     on_own_thread(spinning_loop_group, &expected, "a spinning io_uring loop and the work that waits on it");
     on_own_thread(refused_submission_group, &expected, "io_uring submissions refused while completions that overflowed wait");
+    on_own_thread(late_refusal_group, &expected, "calls refused once the loop is up");
 
     {
         unsigned count = 9;
@@ -2630,12 +3246,12 @@ int main(void) {
     /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, the calls a loop asks once
        (fifteen: epoll_pwait2's question seven, the realtime timerfd's arming five, the ring and the ring without its
        overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), the
-       spinning io_uring loop (two), io_uring's refused submissions (six), three linux aio checks, one epoll
+       spinning io_uring loop (two), io_uring's refused submissions (six), the calls refused once the loop is up (twenty), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 65 on a host
-       with them all (64 in the build for size, whose linux aio calls pass through ev.c's asm block), 49 without linux
-       aio, 56 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 85 on a host
+       with them all (81 in the build for size, whose linux aio calls pass through ev.c's asm block), 66 without linux
+       aio, 76 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
        io_uring or the clock syscall needs
        them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never

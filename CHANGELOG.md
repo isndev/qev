@@ -32,10 +32,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   and 309 then 282 with clang 19; over one ready descriptor 572 then 570, and 603 then 583; over eight 2154 then 2152,
   and 2150 then 2123. The blocking pass keeps the code it had.
   Cases: `test-loops` holds a non-blocking and a blocking pass over 300 ready descriptors, more than the completion
-  queue holds -- every one told again and again, no blocking pass waiting -- on Linux 5.13 or later (before it the
-  kernel refuses a submission while that backlog stands), and `test-linux-internals` a non-blocking pass that begins
-  with `IORING_SQ_TASKRUN` up, a pipe another thread made readable: it enters the kernel once and tells the pipe before
-  it returns, where passes over a quiet pipe never enter.
+  queue holds -- every one told again and again, no blocking pass waiting --, and `test-linux-internals` a non-blocking
+  pass that begins with `IORING_SQ_TASKRUN` up, a pipe another thread made readable: it enters the kernel once and
+  tells the pipe before it returns, where passes over a quiet pipe never enter.
 
 - **Updating the events watched on a descriptor takes a shorter path (Huly QB-1284).** When there is room in
   the change list, the loop appends the descriptor directly. Only a full list takes the separate allocation path.
@@ -128,6 +127,21 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   at the loop's question with four errnos, and failing once at a later wait; the timerfd's arming refused, and answered
   `ECANCELED`; a ring given without `IORING_FEAT_NODROP`; linux aio's `io_getevents` interrupted twice). The
   nanosecond-wait case of `test-loops` skips wherever the call does not work, not only on `ENOSYS`.
+
+- **io_uring: a submission refused while completions overflowed is made again (qb Huly QB-1284).** Linux 5.6 to 5.12
+  refuse a submission (`EBUSY` from `io_uring_enter`) while completions that found the completion queue full wait for
+  room in it: the kernel brings them in only as the queue is read. The backend took every refusal but `EINTR` for
+  fatal, so a loop with more descriptors ready at one reify than its two queues hold -- 64 submissions, 128
+  completions: about 190 ready descriptors started or re-armed in one pass -- ended its process there, on those kernels
+  (Debian 11's 5.10 among them); in v5.2.0 too. The queue is now read, what the kernel holds back is asked for and read
+  too, and the submission is made again. A refusal with nothing in the queue to read is not that one: it stays the
+  error it was, and no submission is made again for it. The reading can happen under the reify that fills the
+  submission ring: the pass that follows does not wait on what it told, and a blocking pass refused in its own
+  submission ends without sleeping. A submission that passes costs no instruction more. Linux 5.13 and later never
+  refuse so, and `test-linux-internals` makes the refusal itself, at the system call: once and four times in one pass
+  over 300 ready descriptors, with nothing to read (the error, once), in a blocking pass's own submission, and under
+  the reify of a blocking pass that then reads a hundred cancelled polls. `test-loops`' passes over 300 ready
+  descriptors meet the kernel's own refusal on 5.6 to 5.12.
 
 - **io_uring: a loop keeps its count of active watchers across `ev_loop_fork` (qb Huly QB-1284).** The backend is made
   again in the child, its deadline timerfd's watcher with it, and the reference the loop gives up for that watcher was

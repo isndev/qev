@@ -152,6 +152,11 @@ qev_test_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, 
    entered the kernel for completions (io_uring_enter with IORING_ENTER_GETEVENTS, its fourth argument's first bit). */
 static unsigned ur_lost_features, ur_ring_flags;
 static int      ur_getevents;
+/* and a submission -- io_uring_enter with something to submit and no flag -- is refused EBUSY when its place among the
+   submissions made since the plan was set is a bit of the plan: what Linux 5.6 to 5.12 answer while completions that
+   overflowed the queue wait for room in it. A submission made again after a refusal takes the next place. */
+static unsigned long long ur_busy_plan;
+static int                ur_busy_seen, ur_busy_given;
 /* and linux aio's question as it comes up -- io_getevents for nothing -- answers EINTR that many times first, as the
    kernel answers it when a signal is pending and it has no event to give (where ev.c makes the call through here: not
    through its own asm block) */
@@ -164,6 +169,16 @@ qev_test_syscall(long nr, long a, long b, long c, long d, long e, long f) {
         --aio_asked_interrupted;
         errno = EINTR;
         return -1;
+    }
+#endif
+#ifdef SYS_io_uring_enter
+    if (nr == SYS_io_uring_enter && b > 0 && !(d & 1)) {
+        int const place = ur_busy_seen++;
+        if (place < 64 && (ur_busy_plan >> place & 1)) {
+            ++ur_busy_given;
+            errno = EBUSY;
+            return -1;
+        }
     }
 #endif
     r = syscall(nr, a, b, c, d, e, f);
@@ -1997,6 +2012,258 @@ static void spinning_loop_group(void *p) {
     }
 }
 
+/* ---- io_uring: a submission refused while completions that overflowed wait (Huly QB-1284) ----
+   The ring has 64 submission entries and a completion queue of 128. Linux 5.6 to 5.12 refuse a submission (EBUSY) while
+   completions that found the queue full wait for room in it: the kernel brings them in only as the queue is read. The
+   backend took any refusal but EINTR for fatal, so a loop with more descriptors ready at one reify than its queues hold
+   ended its process there. It reads the queue, asks for what the kernel holds back, reads that too, and submits again;
+   a refusal with nothing to read is not that one, stays the error it was, and is not answered by another submission.
+   A newer kernel never refuses so, and this one is asked: the refusal is made here, at the wrapper every syscall() of
+   ev.c passes through, by the place of a submission among those made since the plan was set. One pass over 300
+   descriptors that are ready makes five submissions -- four from the reify, each time the submission ring is full,
+   and the pass's own for the rest -- and the fourth is made with the queue full and completions waiting behind it,
+   the very state the older kernels refuse. Where the refusal is met decides what must follow: under a reify, the pass
+   that follows must not wait on what the reading told (ev_run cuts its wait, and the loop's own timerfd watcher is fed
+   for the descriptors armed again with no event to feed); in a blocking pass's own submission, that pass ends without
+   sleeping. */
+#include <sys/resource.h>
+#define BZ_MAX 300
+static struct ev_io bz_w[BZ_MAX];
+static int          bz_fds[BZ_MAX][2], bz_hits[BZ_MAX], bz_n;
+static void         bz_cb(struct ev_loop *l, ev_io *w, int r) { (void) l; (void) r; ++*(int *) w->data; }
+/* count more pipes watched for reading, each with a byte in it when ready; 0 when one cannot be made */
+static int bz_watch(struct ev_loop *l, int count, int ready) {
+    int i;
+    for (i = 0; i < count && bz_n < BZ_MAX; ++i, ++bz_n) {
+        if (pipe(bz_fds[bz_n]) != 0)
+            return 0;
+        if (ready && write(bz_fds[bz_n][1], "x", 1) != 1) {
+            close(bz_fds[bz_n][0]);
+            close(bz_fds[bz_n][1]);
+            return 0;
+        }
+        bz_hits[bz_n] = 0;
+        ev_io_init(&bz_w[bz_n], bz_cb, bz_fds[bz_n][0], EV_READ);
+        bz_w[bz_n].data = &bz_hits[bz_n];
+        ev_io_start(l, &bz_w[bz_n]);
+    }
+    return i == count;
+}
+static void bz_end(struct ev_loop *l) {
+    int i;
+    for (i = 0; i < bz_n; ++i) {
+        ev_io_stop(l, &bz_w[i]);
+        close(bz_fds[i][0]);
+        close(bz_fds[i][1]);
+    }
+    bz_n = 0;
+    ev_loop_destroy(l);
+}
+static int bz_least(int from, int to) {
+    int i, least = bz_hits[from];
+    for (i = from + 1; i < to; ++i)
+        if (bz_hits[i] < least)
+            least = bz_hits[i];
+    return least;
+}
+static int  bz_syserr_errno;
+static void bz_syserr_cb(const char *msg) EV_NOEXCEPT { bz_syserr_errno = errno; ++rq_syserrs; rq_syserr_last = msg; }
+/* a fresh io_uring loop, errors counted, no refusal planned. Its own timerfd's poll is still to be submitted: a
+   non-blocking pass over no descriptor of the program's polls nothing, so it leaves with the first submission. */
+static struct ev_loop *bz_loop(void) {
+    struct ev_loop *l = loop_on(EVBACKEND_IOURING);
+    if (l) {
+        ev_run(l, EVRUN_NOWAIT);
+        ev_set_syserr_cb(bz_syserr_cb);
+        rq_syserrs = 0; rq_syserr_last = ""; bz_syserr_errno = 0;
+        ur_busy_plan = 0; ur_busy_seen = ur_busy_given = 0;
+        bz_n = 0;
+    }
+    return l;
+}
+static void bz_plan(unsigned long long plan) { ur_busy_plan = plan; ur_busy_seen = ur_busy_given = 0; }
+#if EV_USE_IOURING
+/* The polls of the descriptors [from, to) cancelled behind the loop's back: a POLL_REMOVE each, submitted through the
+   loop's own ring with the descriptor's generation left as it is, so that each poll ends -ECANCELED at the generation
+   the loop expects -- a completion that has the loop arm the descriptor again and feeds no event, as the kernel's own
+   cancellation of a poll whose submitting thread exited (qev QB-744). Two completions a descriptor, none read here. */
+static void bz_cancel_polls(struct ev_loop *l, int from, int to) {
+    int i;
+    for (i = from; i < to; ++i) {
+        int const            fd  = bz_fds[i][0];
+        struct io_uring_sqe *sqe = iouring_get_sqe(l);
+        if (!sqe)
+            return; /* a submission ring that never empties: the loop said so */
+        memset(sqe, 0, sizeof *sqe);
+        sqe->opcode    = IORING_OP_POLL_REMOVE;
+        sqe->fd        = fd;
+        sqe->addr      = (uint64_t) ((uint32_t) fd | ((uint64_t) (uint32_t) l->anfds[fd].egen << 32));
+        sqe->user_data = USERDATA_REMOVE;
+        submit_sqe(l, sqe);
+    }
+    while (l->iouring_to_submit > 0)
+        (void) iouring_enter_submit(l, l->iouring_to_submit, "(test) io_uring_enter (cancel)");
+}
+#endif
+static void refused_submission_group(void *p) {
+    int *const      expected = (int *) p;
+    struct ev_loop *l;
+    struct rlimit   rl;
+    char            name[480];
+    int             i, ok, least, given, seen, errors;
+
+    if (!host_gives_iouring()) {
+        SKIP("io_uring: a submission refused while completions that overflowed wait", "the kernel, or a filter, gives no ring here");
+        return;
+    }
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (rlim_t) (2 * BZ_MAX + 64) > rl.rlim_cur) {
+        SKIP("io_uring: a submission refused while completions that overflowed wait", "not enough descriptors for 300 pipes");
+        return;
+    }
+    *expected += 6;
+
+    /* once, under the reify: the fourth submission of the pass that arms 300 ready descriptors */
+    l  = bz_loop();
+    ok = l && bz_watch(l, 300, 1);
+    if (ok) {
+        bz_plan(1ULL << 3);
+        for (i = 0; i < 30; ++i)
+            ev_run(l, EVRUN_NOWAIT);
+    }
+    given = ur_busy_given; errors = rq_syserrs; least = ok ? bz_least(0, 300) : -1;
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
+    snprintf(name, sizeof name, "io_uring: the fourth submission of a reify over 300 ready descriptors refused EBUSY once (%d refusal(s)) -- the queue full, completions behind it -- is made again once the queue was read: no error (%d), and thirty non-blocking passes tell every descriptor at least five times (the least told: %d; QB-1284)",
+             given, errors, least);
+    OK(ok && given == 1 && errors == 0 && least >= 5, name);
+
+    /* four times in one pass: three submissions of its reify and its own, each made again */
+    l  = bz_loop();
+    ok = l && bz_watch(l, 300, 1);
+    if (ok) {
+        bz_plan(1ULL << 1 | 1ULL << 3 | 1ULL << 5 | 1ULL << 7);
+        for (i = 0; i < 30; ++i)
+            ev_run(l, EVRUN_NOWAIT);
+    }
+    given = ur_busy_given; errors = rq_syserrs; least = ok ? bz_least(0, 300) : -1;
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
+    snprintf(name, sizeof name, "io_uring: four submissions of one pass refused EBUSY, three under its reify and its own (%d refusal(s)), each with completions to read: each is made again, no error (%d), every descriptor told at least five times in thirty passes (the least told: %d; QB-1284)",
+             given, errors, least);
+    OK(ok && given == 4 && errors == 0 && least >= 5, name);
+
+    /* nothing to read: the error it was, once, and no submission made again for it */
+    l  = bz_loop();
+    ok = l && bz_watch(l, 1, 0);
+    if (ok) {
+        bz_plan(1ULL << 0);
+        ev_run(l, EVRUN_NOWAIT);
+    }
+    given = ur_busy_given; errors = rq_syserrs; seen = ur_busy_seen;
+    snprintf(name, sizeof name, "io_uring: a submission refused EBUSY with nothing in the queue to read is the error it was -- reported once (%d, \"%s\", errno %d), and not made again (%d submission(s) in that pass; QB-1284)",
+             errors, rq_syserr_last, bz_syserr_errno, seen);
+    OK(ok && given == 1 && errors == 1 && bz_syserr_errno == EBUSY && !strcmp(rq_syserr_last, "(libev) io_uring_enter (submit)") && seen == 1, name);
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
+
+    /* refused, read, made again, refused again with nothing more to read: one error, three submissions, no fourth */
+    l  = bz_loop();
+    ok = l && bz_watch(l, 70, 1);
+    if (ok) {
+        bz_plan(1ULL << 1 | 1ULL << 2);
+        ev_run(l, EVRUN_NOWAIT);
+    }
+    given = ur_busy_given; errors = rq_syserrs; seen = ur_busy_seen;
+    snprintf(name, sizeof name, "io_uring: a submission refused EBUSY, made again once the queue was read, and refused again with nothing left to read, is the error it was -- once (%d, errno %d) -- after three submissions in all (%d), never a fourth (QB-1284)",
+             errors, bz_syserr_errno, seen);
+    OK(ok && given == 2 && errors == 1 && bz_syserr_errno == EBUSY && seen == 3, name);
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
+
+    /* a blocking pass refused in its own submission: ready descriptors fill the reify's three submissions to the
+       last entry -- 192 less what the loop has to submit already, its timerfd's poll --, eight quiet ones are the
+       pass's own -- refused. The reading tells the ready ones, nothing else can end the wait: the pass ends without
+       sleeping, its 0.5 s timer unfired, and the ready ones are invoked by it. */
+    l  = bz_loop();
+    {
+        ev_timer  t;
+        ev_tstamp began = 0., took = -1.;
+        int const ready = l ? 192 - (int) l->iouring_to_submit : 0;
+        int       own = -1;
+        ok = l && bz_watch(l, ready, 1) && bz_watch(l, 8, 0);
+        if (ok) {
+            rq_ticks = 0;
+            ev_now_update(l);
+            ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
+            bz_plan(1ULL << 3);
+            began = ev_time();
+            ev_run(l, EVRUN_ONCE);
+            took = ev_time() - began;
+            ev_timer_stop(l, &t);
+            for (own = 0, i = ready; i < ready + 8; ++i)
+                own += bz_hits[i]; /* the eight of the pass's own submission: quiet, told nothing */
+        }
+        given = ur_busy_given; errors = rq_syserrs; least = ok ? bz_least(0, ready) : -1;
+        snprintf(name, sizeof name, "io_uring: a blocking pass whose own submission -- eight quiet descriptors -- is refused EBUSY (%d refusal(s)) ends without sleeping once the queue it read told %d ready descriptors (%.3f s of its 0.5 s timer, the timer fired %d time(s)), every one of them invoked by that pass (the least told: %d, the eight: %d), no error (%d; QB-1284)",
+                 given, ready, took, rq_ticks, least, own, errors);
+        OK(ok && given == 1 && errors == 0 && took >= 0. && took < 0.25 && rq_ticks == 0 && least == 1 && own == 0, name);
+    }
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
+
+    /* under the reify of a blocking pass, a reading that feeds no event: a hundred quiet descriptors whose polls were
+       cancelled -- 200 completions, more than the queue holds, each poll's one telling the loop to arm its descriptor
+       again. The reify that arms seventy more quiet descriptors is refused its submission and reads them: the hundred
+       are left for the next reify, nothing is pending, and nothing can wake the pass but its 0.5 s timer. It must not
+       wait: it ends at once, and the pass after it arms the hundred again -- a byte on each is told. */
+    l  = bz_loop();
+    ok = l && bz_watch(l, 100, 0);
+    {
+        ev_timer  t;
+        ev_tstamp began = 0., took = -1.;
+        int       wrote = 0;
+        if (ok) {
+            ev_run(l, EVRUN_NOWAIT); /* the hundred polls submitted */
+            bz_cancel_polls(l, 0, 100);
+            ok = bz_watch(l, 70, 0);
+        }
+        if (ok) {
+            rq_ticks = 0;
+            ev_now_update(l);
+            ev_timer_init(&t, rq_tick_cb, 0.5, 0.); ev_timer_start(l, &t);
+            bz_plan(1ULL << 0);
+            began = ev_time();
+            ev_run(l, EVRUN_ONCE);
+            took = ev_time() - began;
+            ev_timer_stop(l, &t);
+            bz_plan(0);
+            ev_run(l, EVRUN_NOWAIT); /* the hundred armed again */
+            for (i = 0; i < 100; ++i)
+                wrote += write(bz_fds[i][1], "x", 1) == 1;
+            for (i = 0; i < 5; ++i)
+                ev_run(l, EVRUN_NOWAIT);
+        }
+        given = ur_busy_given; errors = rq_syserrs; least = ok ? bz_least(0, 100) : -1;
+        snprintf(name, sizeof name, "io_uring: a blocking pass whose reify is refused its submission EBUSY and reads a hundred cancelled polls -- descriptors to arm again, no event to feed -- does not wait on them (%.3f s of its 0.5 s timer, the timer fired %d time(s)), and the next pass arms them: a byte on each (%d written) is told (the least told: %d), no error (%d; QB-1284)",
+                 took, rq_ticks, wrote, least, errors);
+        OK(ok && errors == 0 && took >= 0. && took < 0.25 && rq_ticks == 0 && wrote == 100 && least >= 1, name);
+    }
+    ev_set_syserr_cb(0);
+    bz_plan(0);
+    if (l)
+        bz_end(l);
+}
+
 /* The groups whose loops are made with ev_loop_new(EVFLAG_AUTO) -- io_uring loops under LIBEV_FLAGS=128 --: the
    environment's probe, the timerfd's two groups and inotify's, run on a thread of their own (on_own_thread). */
 static void auto_loop_groups(void *p) {
@@ -2122,6 +2389,7 @@ int main(void) {
     on_own_thread(auto_loop_groups, &expected, "the timerfd and inotify groups");
     on_own_thread(refused_calls_group, &expected, "the calls a loop asks once before it counts on them");
     on_own_thread(spinning_loop_group, &expected, "a spinning io_uring loop and the work that waits on it");
+    on_own_thread(refused_submission_group, &expected, "io_uring submissions refused while completions that overflowed wait");
 
     {
         unsigned count = 9;
@@ -2362,12 +2630,12 @@ int main(void) {
     /* ev.c's raw syscall wrappers (two), twelve timerfd checks, nine inotify checks, the calls a loop asks once
        (fifteen: epoll_pwait2's question seven, the realtime timerfd's arming five, the ring and the ring without its
        overflow feature two, linux aio's question interrupted one -- where ev.c makes that call through libc), the
-       spinning io_uring loop (two), three linux aio checks, one epoll
+       spinning io_uring loop (two), io_uring's refused submissions (six), three linux aio checks, one epoll
        check, then linux aio's QB-1283 checks -- its two orders, order B again under an io collect interval, the
        fallback served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain
-       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 59 on a host
-       with them all (58 in the build for size, whose linux aio calls pass through ev.c's asm block), 43 without linux
-       aio, 50 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
+       rests on (three) -- epoll's watcher started while the wait runs (one), and epoll's restart (two): 65 on a host
+       with them all (64 in the build for size, whose linux aio calls pass through ev.c's asm block), 49 without linux
+       aio, 56 without a pseudo-terminal (the wrappers are compiled wherever linux aio,
        io_uring or the clock syscall needs
        them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never

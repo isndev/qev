@@ -49,7 +49,6 @@ static void msleep(int ms) { Sleep((DWORD) ms); }
 #endif
 #ifdef __linux__
 # include <sys/resource.h>
-# include <sys/syscall.h>
 #endif
 /* the refused-call cases put a seccomp filter on a process of their own: where the kernel's headers describe one */
 #if defined(__linux__) && defined(__has_include)
@@ -2112,26 +2111,12 @@ static void test_iouring_blocking_timer(void) {
    are told once and nobody is told again. Each descriptor stays ready (its byte is left in the pipe): after fifty
    passes every one of the 300 has been told several times. The blocking pass asks the same way, in its own code:
    fifty EVRUN_ONCE passes then tell every descriptor again, and the 50 ms timer beside them never fires: none waited.
-   Linux 5.6 to 5.12 refuse a submission while such a backlog stands (EBUSY from io_uring_enter, until the queue is
-   read), which this backend takes for fatal: the case is not made there. The kernel is asked by a ring of the case's
-   own: IORING_FEAT_RSRC_TAGS came with 5.13, the first release that submits whatever the backlog. */
+   Linux 5.6 to 5.12 also refuse a submission while such a backlog stands (EBUSY, until the queue is read): there the
+   reify of these 300 meets it, reads the queue and submits again -- test-linux-internals makes that refusal on any
+   kernel. */
 #define OV_FDS 300
 static int ov_hits[OV_FDS];
 static void ov_cb(struct ev_loop *l, ev_io *w, int r) { (void)l; (void)r; ++*(int *) w->data; }
-/* the feature word of a ring the kernel gives here, 0 with none */
-static unsigned ov_ring_features(void) {
-#ifdef SYS_io_uring_setup
-    unsigned params[30]; /* struct io_uring_params: 120 octets; features is its sixth word */
-    int      ring;
-    memset(params, 0, sizeof params);
-    ring = (int) syscall(SYS_io_uring_setup, 64, params);
-    if (ring < 0) return 0;
-    close(ring);
-    return params[5];
-#else
-    return 0;
-#endif
-}
 static void test_iouring_nowait_overflow(void) {
     const char *name = "io_uring: fifty non-blocking passes over 300 ready descriptors, more than the completion queue holds, tell every one of them at least five times (QB-1284)";
     const char *wait = "io_uring: fifty blocking passes over the same 300 tell every one of them at least five times, and the 50 ms timer beside them never fires (QB-1284)";
@@ -2139,11 +2124,6 @@ static void test_iouring_nowait_overflow(void) {
     struct ev_loop *l; struct rlimit rl; int i, n = 0, least, most, pass; ev_timer t; ev_tstamp t0, took;
     if (!(ev_supported_backends() & EVBACKEND_IOURING)) { SKIP(name, "io_uring not compiled in"); SKIP(wait, "io_uring not compiled in"); return; }
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (rlim_t) (2 * OV_FDS + 64) > rl.rlim_cur) { SKIP(name, "not enough descriptors for 300 pipes"); SKIP(wait, "not enough descriptors for 300 pipes"); return; }
-    if (!(ov_ring_features() & (1u << 10))) { /* IORING_FEAT_RSRC_TAGS */
-        SKIP(name, "the kernel gives no ring, or refuses a submission while completions that overflowed wait (Linux 5.6 to 5.12)");
-        SKIP(wait, "the kernel gives no ring, or refuses a submission while completions that overflowed wait (Linux 5.6 to 5.12)");
-        return;
-    }
     l = ev_loop_new(EVBACKEND_IOURING);
     if (!l) { SKIP(name, "io_uring unavailable at runtime"); SKIP(wait, "io_uring unavailable at runtime"); return; }
     for (i = 0; i < OV_FDS; ++i) {

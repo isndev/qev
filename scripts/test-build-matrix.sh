@@ -358,8 +358,7 @@ SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
 case "$($CC --version 2>&1)" in *clang*) SAN="$SAN -fno-sanitize=function";; esac
 if cmake -S . -B b-san -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS="$SAN" >b-san-cfg.log 2>&1 \
    && cmake --build b-san -j >b-san.log 2>&1 \
-   && SANLIB=$(ls b-san/libqev*.a 2>/dev/null | head -1) \
-   && [ -n "$SANLIB" ] \
+   && SANLIB=b-san/libqevd.a && [ -e "$SANLIB" ] \
    && $CC $SAN smoke.c -Ib-san/include -Ib-san "$SANLIB" -lm -o smoke_san >san-link.log 2>&1; then
   LEAK=0; [ "$(uname -s)" = Linux ] && LEAK=1   # detect_leaks unsupported on macOS ASan
   if ASAN_OPTIONS=detect_leaks=$LEAK UBSAN_OPTIONS=halt_on_error=1 ./smoke_san >san-run.log 2>&1 \

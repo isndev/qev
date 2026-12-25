@@ -146,9 +146,10 @@ jobs:
       - name: The skip list's own cases
         shell: bash
         run: bash scripts/skip-list.sh self-test
-      # Six suites register here: watchers, loops, wepoll, win32-internals, the ev++.h suite and
-      # the libevent layer's. The last two ran only in the POSIX build matrix until Huly QB-1071,
-      # and a floor of one let a lost suite stay green: the floor is the count.
+      # Seven suites register here: watchers, loops, wepoll, win32-internals, the ev++.h suite, the
+      # link names' (a static build's alone: Huly QB-1284) and the libevent layer's. The ev++.h suite and
+      # the last ran only in the POSIX build matrix until Huly QB-1071, and a floor of one let a lost
+      # suite stay green: the floor is the count.
       # CTest rewrites Testing/Temporary/LastTest.log on every invocation, `-N` included: the record of the run above
       # is read here, before the next step lists the tests (the row's list is held further down).
       - name: What the static build did not run
@@ -159,7 +160,7 @@ jobs:
         run: |
           n=$(ctest --test-dir build -C Release -N | sed -n 's/^Total Tests: //p')
           echo "registered tests: ${n:-0}"
-          [ "${n:-0}" -ge 6 ] || { echo "::error::ctest registered ${n:-0} tests, expected at least 6 - a suite did not build"; exit 1; }
+          [ "${n:-0}" -ge 7 ] || { echo "::error::ctest registered ${n:-0} tests, expected at least 7 - a suite did not build"; exit 1; }
       # release.yml publishes the Windows archive from a SHARED build (-DBUILD_SHARED_LIBS=ON), and
       # the two builds are not the same program: a translation unit that reads one of the library's
       # exported VARIABLES (ev_default_loop_ptr behind EV_DEFAULT_UC, ev_rt_now) links in the static

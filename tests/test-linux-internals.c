@@ -44,13 +44,13 @@
 #ifdef __linux__
 
 /* the configuration the qev target compiles ev.c with, then the timerfd and the linux aio backend
-   forced on (ev.c turns the backend off again without <linux/aio_abi.h>, io_getevents or epoll, and the
-   checks that read its state are compiled only where it stays on) */
+   forced on, where <linux/aio_abi.h> is there to include (ev.c turns the backend off again without it, io_getevents or
+   epoll, and the checks that read its state are compiled only where it stays on) */
 #include QB_EV_CONFIG_H
 #undef EV_USE_TIMERFD
 #define EV_USE_TIMERFD 1
 #undef EV_USE_LINUXAIO
-#define EV_USE_LINUXAIO 1
+#define EV_USE_LINUXAIO HAVE_LINUX_AIO_ABI_H
 /* linux-internals-size (QEV_TEST_SIZE_PROFILE): the same checks with ev.c built for size -- EV_FEATURES 0x7c, what ev.h
    makes it under -Os where no configuration pins it (the autotools build, an embedder's) --, where ev.c makes linux
    aio's system calls through its own x86-64 asm block. qev's CMake configuration pins 0x7f, so no other build compiles

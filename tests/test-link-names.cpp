@@ -61,6 +61,6 @@ int main() {
     ev_loop_destroy(loop);
     ev_loop_destroy(main_loop);
     OK(ev_default_loop_ptr == nullptr, "the default loop destroyed");
-    std::printf("=== %d run, %d failed ===\n", g_run, g_fail);
+    std::printf("\n== link-names: %d run, %d failed ==\n", g_run, g_fail);
     return g_fail != 0;
 }

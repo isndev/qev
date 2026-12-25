@@ -3797,6 +3797,59 @@ static void getevents_refused_group(void *p) {
         }
     }
 
+    /* the two refusals in one submission: refused EBUSY, as Linux 5.5 to 5.12 answer while the queue is full, it reads the
+       queue and asks for the backlog, and that entry is refused. The change is noted there and leaves nothing to
+       submit: the submission is not made again -- it was, over an empty ring: the kernel took none, an error --, and
+       the loop goes on as an epoll loop. In a blocking pass's own submission, under a reify whose flush it is, and with
+       a queue that held nothing. Every ready descriptor is told, and the 0.2 s timer fires. A blocking pass asks for the
+       backlog once more before it ends, refused again: two refusals at most. */
+    {
+        static const struct { const char *where; unsigned long long plan; int ready, quiet; } shapes[] = {
+            {"in a blocking pass's own submission", 1ULL << 3, 191, 8},
+            {"under a reify over 300 ready descriptors", 1ULL << 3, 300, 0},
+            {"with nothing in the queue to read", 1ULL << 0, 0, 1},
+        };
+        for (s = 0; s < sizeof shapes / sizeof shapes[0]; ++s)
+            for (a = 1; a < sizeof answers / sizeof answers[0]; ++a) {
+                struct waited w = {0, 0, 0};
+                size_t        at;
+                snprintf(name, sizeof name, "io_uring: a submission refused EBUSY %s, then the entry that asks for the backlog %s", shapes[s].where, answers[a].name);
+                at = strlen(name);
+                if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur < 2 * 300 + 64) {
+                    SKIP(name, "not enough descriptors");
+                    continue;
+                }
+                ++*expected;
+                while (waited_again(&w)) {
+                    struct ev_loop *l     = lf_loop(EVBACKEND_IOURING);
+                    int const       ready = shapes[s].ready == 191 && l ? 192 - (int) l->iouring_to_submit : shapes[s].ready;
+                    int const       ok    = l && bz_watch(l, ready, 1) && bz_watch(l, shapes[s].quiet, 0);
+                    ev_timer        t;
+                    ev_tstamp       began = 0., took = -1.;
+                    int             least = -1;
+                    if (ok) {
+                        lf_set(LF_GETEVENTS, answers[a].error, 0, 0);
+                        bz_plan(shapes[s].plan);
+                        rq_ticks = 0;
+                        began    = ev_time();
+                        ev_now_update(l);
+                        ev_timer_init(&t, rq_tick_cb, 0.2, 0.); ev_timer_start(l, &t);
+                        wait_for(&t);
+                        while (!rq_ticks && ev_time() - began < 3.)
+                            ev_run(l, EVRUN_ONCE);
+                        took = ev_time() - began;
+                        ev_timer_stop(l, &t);
+                        least = ready ? bz_least(0, ready) : 1;
+                    }
+                    snprintf(name + at, sizeof name - at, " (%d and %d refusal(s)): the loop goes on as an epoll loop (backend %u), its ready descriptors told (the least: %d), its 0.2 s timer fired (%.3f s, %d time(s)), no error (%d; QB-1284)",
+                             ur_busy_given, lf_given[LF_GETEVENTS], l ? ev_backend(l) : 0, least, took, rq_ticks, rq_syserrs);
+                    waited_ok(&w, ok && ur_busy_given == 1 && lf_given[LF_GETEVENTS] >= 1 && lf_given[LF_GETEVENTS] <= 2 && ev_backend(l) == EVBACKEND_EPOLL && least >= 1 && rq_ticks == 1 && took >= 0.19 && rq_syserrs == 0, name);
+                    bz_plan(0);
+                    lf_end(l);
+                }
+            }
+    }
+
     /* an errno of the call's own, one member of each list no other case holds, planted once: the error it was, and
        the loop on its backend still */
     {

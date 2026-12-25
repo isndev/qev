@@ -14,8 +14,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   a nested `ev_run` begins under it, and one that keeps such a request itself had to guess when to say it again -- and
   said `EVBREAK_ONE` over an `EVBREAK_ALL` asked meanwhile. qb keeps one for the run a `break_one()` is meant for,
   and says it again, from that run, only when this reads `EVBREAK_CANCEL`. C++: `ev::loop_ref::break_state ()`. One
-  more exported name (89 in the embedded list of `CMakeLists.txt`, `Symbols.ev`), documented in `docs/ev.pod` beside
-  `ev_break`.
+  more exported name (`Symbols.ev`), documented in `docs/ev.pod` beside `ev_break`.
   Cases: `test_break_state` (`tests/test-loops.c`, nine checks, all unconditional: the floor goes from 71 to 80) and
   `test_break_state` (`tests/test-cxx.cpp`, floor 9 to 10).
 
@@ -77,9 +76,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   periodics (`time_update`, `ev_now_set`); an embedder that ran the loop only when `ev_timer_next` was due never let it
   look, and a periodic fired on the wall clock it had before the jump (see Fixed). An embedder that bounds a park with
   `ev_timer_next` wakes once per half second while a periodic is active -- a blocking `ev_run` without a timerfd wakes
-  about once a minute for the same check -- and a loop without a monotonic clock, where every pass reads the wall
-  clock, names no such read: `loop_init` starts its `now_floor` beyond any reading, so `ev_timer_next` tests no clock
-  flag on the passes that ask it. Without a periodic the answer is what it was. `docs/ev.pod` says so; the new
+  every 0.743 s for the same check -- and a loop without a monotonic clock, where every pass reads the wall clock, names
+  no such read: `loop_init` starts its `now_floor` beyond any reading, so `ev_timer_next` tests no clock flag on the
+  passes that ask it. Without a periodic the answer is what it was. `docs/ev.pod` says so; the new
   `test_timer_next_wall_read` (`tests/test-loops.c`, unconditional floor 59 -> 63) is red on the base.
 
 - **Embedded, the library links under its embedder's names; standalone, nothing changes (Huly QB-1139).**
@@ -123,7 +122,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   (`(libev) epoll_wait: Operation not permitted`, then `abort()`) -- any program that waits, since v5.1.0. The call now
   serves only if it WORKED when the loop asked (asked again when a pending signal interrupts it); refused, whatever the
   errno, the loop keeps `epoll_wait` and whole milliseconds, as on a kernel without the call. A filter put on a process
-  after its loop came up is the next entry's.
+  after its loop came up has an entry of its own in this section.
   The same rule now holds wherever a loop counted on a call it had not seen work. The io_uring backend makes one
   `io_uring_enter` of nothing and disarms its timerfd once as it comes up, and the linux aio backend makes one
   `io_submit` and one `io_getevents` of nothing (asked again when a pending signal interrupts it): under a filter that
@@ -158,9 +157,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   A refused call is now met wherever the backend makes it: `poll(2)` on the ring, refused at a blocking pass, and
   `io_setup`, refused in the child of a linux aio loop across `ev_loop_fork`, both ended the process, and both loops
   now go on as epoll loops; the linux aio backend's question as a loop comes up, interrupted without end by a filter
-  that answers `EINTR`, is asked sixteen times at most, where the creation of the loop never returned. What still
-  ends the process, as in v5.2.0, because there is no older path to go to: `epoll_wait`, `epoll_create1`, `epoll_ctl`,
-  `eventfd2` and `pipe2` refused.
+  that answers `EINTR`, is asked sixteen times at most, where the creation of the loop never returned. Three refusals
+  still end the process, as in v5.2.0: `epoll_wait`; `epoll_create1` once the loop is up, in the child of a fork or as
+  the loop leaves io_uring; `eventfd2` and `pipe2` both, where `eventfd2` alone leaves the loop a pipe. `epoll_create1`
+  refused while the loop is made gives it the next backend. `epoll_ctl` refused with `EPERM` reads as the kernel's
+  answer for a regular file: the descriptor is taken for always ready, and the loop goes round on it without a pause.
 
 - **Linux aio: a request a pass without a poll left queued follows its watcher (qb Huly QB-1284).** The backend queues
   its requests as the changes are made and submits them in its poll, and a pass under `EVRUN_NOPOLL` makes the changes
@@ -181,7 +182,7 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   callback take a reference back for a watcher that was never started: the loop's count of active watchers stayed one
   too high for good, and a run that should have ended never did (v5.2.0 ended it; the reference came with the entry
   above this release's refused arming). The reference is taken back only for a started watcher. Such a child's loop
-  is one that never had a timerfd: a blocking pass is at most `MAX_BLOCKTIME` (59.743 s), so a periodic is late by at
+  is one that never had a timerfd: a blocking pass is at most `MAX_BLOCKTIME` (0.743 s), so a periodic is late by at
   most that after the wall clock is set. Cases: `test-linux-internals`, each call refused with `EPERM`, `ENOSYS` and
   `EMFILE`.
 
@@ -230,17 +231,18 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
   completions: about 190 ready descriptors started or re-armed in one pass -- ended its process there, on those kernels
   (Debian 11's 5.10 among them); in v5.2.0 too. The queue is now read, what the kernel holds back is asked for and read
   too, and the submission is made again. A refusal with nothing in the queue to read is not that one: it stays the
-  error it was, and no submission is made again for it. The reading can happen under the reify that fills the
-  submission ring: the pass that follows does not wait on what it told, and a blocking pass refused in its own
+  error it was, and no submission is made again for it. Where a filter refuses the call that asks for what the kernel
+  holds back, the loop goes on as an epoll loop, as at its other entries. The reading can happen under the reify that
+  fills the submission ring: the pass that follows does not wait on what it told, and a blocking pass refused in its own
   submission ends without sleeping; when the reading took the expiry of the loop's own timerfd, armed for an earlier
   pass's deadline, that pass arms it again before it waits, and does not end on `poll (2)`'s whole milliseconds. A
   submission that passes costs no instruction more, a blocking pass 3 (g++ 14) or 4 (clang 19) for that expiry. Linux
-  5.13 and later never refuse so, and `test-linux-internals` makes the refusal itself, at the system call: once and
-  four times in one pass over 300 ready descriptors, with nothing to read (the error, once), in a blocking pass's own
+  5.13 and later never refuse so, and `test-linux-internals` makes the refusal itself, at the system call: once and four
+  times in one pass over 300 ready descriptors, with nothing to read (the error, once), in a blocking pass's own
   submission, with the timerfd's expiry in the queue it reads, and under the reify of a blocking pass that then reads a
-  hundred cancelled polls. `test-loops`' passes over 300 ready descriptors meet the kernel's own refusal on 5.5 to
-  5.12: on Debian 11's 5.10.46 it was met a hundred times in a run and recovered from each time. 5.5 to 5.9, 5.11 and
-  5.12 have run neither suite.
+  hundred cancelled polls. `test-loops`' passes over 300 ready descriptors meet the kernel's own refusal on 5.5 to 5.12:
+  on Debian 11's 5.10.46 it was met a hundred times in a run and recovered from each time. 5.5 to 5.9, 5.11 and 5.12
+  have run neither suite.
 
 - **io_uring: a loop keeps its count of active watchers across `ev_loop_fork` (qb Huly QB-1284).** The backend is made
   again in the child, its deadline timerfd's watcher with it, and the reference the loop gives up for that watcher was

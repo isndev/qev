@@ -544,8 +544,10 @@ delivers signals synchronously, which makes it both faster and might make
 it possible to get the queued signal data. It can also simplify signal
 handling with threads, as long as you properly block signals in your
 threads that are not interested in handling them. qev: a loop on the linux
-aio backend takes its signals through its pipe even so, as where the kernel
-has no signalfd, for its poll of a signalfd never completes.
+aio backend ignores this flag, for its poll of a signalfd never completes:
+it installs signal handlers and unblocks the signals it watches, as a loop
+made without the flag does, and still does so once it has gone on as an
+epoll loop.
 
 Signalfd will not be used by default as this changes your signal mask, and
 there are a lot of shoddy libraries and programs (glib's threadpool for
@@ -564,7 +566,9 @@ starts (until qev 5.1 the test was inverted, as in libev 4.33: the flag
 unblocked, the default did not), and not around C<EVFLAG_SIGNALFD> either.
 A signalfd only receives signals that are blocked, so with both flags the
 caller keeps them blocked itself, as in the "signal receiver thread" setup
-described under L</The special problem of threads signal handling>.
+described under L</The special problem of threads signal handling>. A loop
+on the linux aio backend has no signalfd (see C<EVFLAG_SIGNALFD>): there the
+caller leaves the signals unblocked in one thread, with both flags too.
 
 This behaviour is useful when you want to do your own signal handling, or
 want to handle signals only in specific threads and want to avoid libev
@@ -857,8 +861,10 @@ isn't available.
 =item ev_loop_destroy (loop)
 
 Destroys an event loop object (frees all memory and kernel state
-etc.). The cleanup watchers are invoked first, as they always were. Then
-every watcher still started on the loop, or pending in it, is
+etc.). The cleanup watchers are invoked first, as they always were. When
+there is one, whatever else is pending in the loop is invoked with them, in
+the order of the priorities, so stop a watcher whose callback must not run
+any more. Then every watcher still started on the loop, or pending in it, is
 I<detached>: it is left inactive and not pending -- the state its
 C<ev_TYPE_stop> leaves -- and no callback is invoked for it. So
 C<ev_is_active> and C<ev_is_pending> return false for it afterwards, a
@@ -866,25 +872,32 @@ C<ev_TYPE_stop> that comes after the loop returns at once without reading
 the freed loop, and the watcher can be started again on another loop (a
 timer keeps the delay it had left). Signal and child watchers sit on
 process-wide lists: they are stopped for real, which also gives a signal
-back its default action once the loop that watched it is gone. Stopping
+back its default action once the loop that watched it is gone. A program
+that must survive the signal blocks it in every thread, destroys the loop,
+installs its own handler, and unblocks it: a handler installed before is
+replaced. On Windows, which has no signal mask, install it right after. A
+loop that takes its signals through a signalfd (C<EVFLAG_SIGNALFD>) leaves
+the action as it is, but unblocks the signal in the calling thread unless it
+has C<EVFLAG_NOSIGMASK>, and one already pending is delivered there and then:
+install the handler before the loop is destroyed. Stopping
 your watchers yourself I<before> calling this function is still the
 cleanest order; a watcher whose owner outlives its loop -- an object with
 static storage, a thread-local destroyed later -- no longer has to.
 
-Through qev 5.2 none of the active watchers was touched: C<ev_is_active> still
+Through qev 5.2 none of the active watchers was changed: C<ev_is_active> still
 returned true, and a late stop read and wrote the freed loop.
 
 The price is one rule, B<new after qev 5.2>: the loop I<writes> to every watcher
 still started on it or pending in it when it is destroyed, so such a
 watcher B<must still be allocated at that moment>. Free it after
 C<ev_loop_destroy>, or stop it first; never free it started and then
-destroy its loop. libev did not touch the watchers there, so a program
-that freed a started watcher and then destroyed the loop without running
-it again worked by accident. Two shapes to look for: a cleanup watcher's
-callback that frees watchers which are still started (the cleanup
-watchers run first, the detach after them), and an C<atexit> handler that
-destroys the default loop after objects with static storage that own
-started watchers were destroyed without stopping them.
+destroy its loop. libev did not touch the watchers there, and qev 5.2 only
+read some of them, so a program that freed a started watcher and then
+destroyed the loop without running it again seemed to work. Two shapes to
+look for: a cleanup watcher's callback that frees watchers which are still
+started (the cleanup watchers run first, the detach after them), and an
+C<atexit> handler that destroys the default loop after objects with static
+storage that own started watchers were destroyed without stopping them.
 
 This function is normally used on loop objects allocated by
 C<ev_loop_new>, but it can also be used on the default loop returned by
@@ -974,7 +987,9 @@ use.
 The answer can change during a loop's life: an io_uring or linux aio loop
 that is refused one of its own calls -- a seccomp filter put on the process
 once the loop is up -- goes on as an epoll loop, and answers
-C<EVBACKEND_EPOLL> from its next pass on.
+C<EVBACKEND_EPOLL> once it has changed: a linux aio loop in the pass that
+meets the refusal, an io_uring loop at its next poll, usually one pass
+later. These passes can end with nothing reported, so keep running the loop.
 
 =item ev_tstamp ev_now (loop)
 
@@ -1195,7 +1210,9 @@ run is forgotten as soon as a nested C<ev_run> begins under it. A program
 that keeps such a request itself says it again -- C<ev_break (loop,
 EVBREAK_ONE)> once the nested runs have returned -- only when this function
 returns C<EVBREAK_CANCEL>, and so leaves a break asked meanwhile as it is.
-Like any read of the loop, it is for the thread that runs the loop.
+Like any read of the loop, it is for the thread that runs the loop. Do not
+call it from the callbacks of C<ev_set_loop_release_cb>: while it polls, a
+loop built with assertions holds a value of its own there.
 
 =item ev_ref (loop)
 
@@ -3717,10 +3734,9 @@ signal watchers).
 When this is not possible, or you want to use the default loop for
 other reasons, then in the process that wants to start "fresh", call
 C<ev_loop_destroy (EV_DEFAULT)> followed by C<ev_default_loop (...)>.
-Destroying the default loop will "orphan" (not stop) all registered
-watchers, so you have to be careful not to execute code that modifies
-those watchers. Note also that in that case, you have to re-register any
-signal watchers.
+Destroying the default loop detaches all registered watchers (qev; see
+C<ev_loop_destroy>): they are left inactive, and none of them is started on
+the new loop. Start again there the ones you want, signal watchers included.
 
 =head3 Watcher-Specific Functions and Data Members
 

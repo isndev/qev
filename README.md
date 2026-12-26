@@ -229,8 +229,9 @@ The loop's contract:
   kqueue wait again for what is left, 255 interruptions at most); a wait after which the
   loop's kernel state is made again (an event of a stale generation, a removal the kernel
   refuses, kqueue's call that returned errors alone four times); linux aio's pass that
-  regrows its ring or falls back to epoll alone; and any wait of event ports, which make
-  none again.
+  regrows its ring or falls back to epoll alone; io_uring's pass that is refused one of its
+  calls, and the one that then changes the loop to epoll; and any wait of event ports, which
+  make none again.
 - **An embedder-supplied clock** (`ev_now_set`) and a pass that reads the clock once.
 - **Watcher counts the embedder can read without a call** (`ev_io_count_addr`,
   `ev_timer_count_addr`, `ev_periodic_count_addr`, `ev_active_count_addr`,
@@ -389,7 +390,8 @@ silently disappearing.
 > and resolves them from whichever archive came first on the command line. Pick one.
 >
 > A qev embedded with `add_subdirectory` and `QB_EV_EMBED_INCLUDE_DIR` set, as in qb, is not
-> concerned: its symbols are `qb_ev_*`, so the program can also link a libev.
+> concerned: its `ev_*` symbols are `qb_ev_*`, so the program can also link a libev. The
+> libevent layer below keeps its names there too.
 
 The **libevent** compatibility layer (`event.h`) is kept but **off by default**: it
 exports 24 *unprefixed* upstream libevent symbols, and libevent is far more widely

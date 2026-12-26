@@ -19,6 +19,7 @@ per-backend-smoke|-|backend linuxaio refused by this host
 no-aio-header-internals|linux-internals|linux aio's question interrupted by a signal (linux aio is not compiled in)
 no-aio-header-internals|linux-internals|linux aio refused one of its calls once the loop is up (linux aio is not compiled in)
 no-aio-header-internals|linux-internals|a signal on a linux aio loop made with EVFLAG_SIGNALFD (no loop on this backend here)
+no-aio-header-internals|linux-internals|linux aio: a loop destroyed with its watchers started (no loop on this backend here)
 no-aio-header-internals|linux-internals|linux aio: its own epoll fd, its two wake orders and its EINVAL fallback (not compiled in: no <linux/aio_abi.h>, io_getevents or epoll)
 # the reduced profile compiles five watcher families out
 reduced-profile|watchers|idle (EV_IDLE_ENABLE is 0 in this build)

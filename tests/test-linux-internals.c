@@ -2954,6 +2954,7 @@ static void refused_submission_group(void *p) {
         bz_end(l);
 
 #ifdef QEV_TEST_VERIFY_PROFILE
+    (void) bz_error_cb;
     SKIP("io_uring: a watched descriptor closed under a refused submission", "the loop's own checks stop the program on a watcher whose descriptor is closed");
     --*expected;
 #else
@@ -4398,22 +4399,36 @@ static void signal_flag_group(void *p) {
 static void dl_io(EV_P_ ev_io *w, int revents) { (void) w; (void) revents; }
 static void dl_timer(EV_P_ ev_timer *w, int revents) { (void) w; (void) revents; }
 static void dl_periodic(EV_P_ ev_periodic *w, int revents) { (void) w; (void) revents; }
+#if EV_IDLE_ENABLE
 static void dl_idle(EV_P_ ev_idle *w, int revents) { (void) w; (void) revents; }
+#endif
+#if EV_PREPARE_ENABLE
 static void dl_prepare(EV_P_ ev_prepare *w, int revents) { (void) w; (void) revents; }
+#endif
+#if EV_CHECK_ENABLE
 static void dl_check(EV_P_ ev_check *w, int revents) { (void) w; (void) revents; }
+#endif
 static void dl_async(EV_P_ ev_async *w, int revents) { (void) w; (void) revents; }
 static void dl_once(int revents, void *arg) { (void) revents; (void) arg; }
-/* -1: no loop on this backend, or no pipe; else how many of the twelve were left as ev_TYPE_stop leaves them */
+/* two io, five timers, a periodic, an async, and the kinds this build has of the other three */
+#define DL_COUNT (9 + !!EV_IDLE_ENABLE + !!EV_PREPARE_ENABLE + !!EV_CHECK_ENABLE)
+/* -1: no loop on this backend, or no pipe; else how many of the DL_COUNT were left as ev_TYPE_stop leaves them */
 static int destroyed_with_watchers(unsigned int flag) {
     struct ev_loop *l;
     ev_io           io[2];
     ev_timer        timers[5];
     ev_periodic     periodic;
-    ev_idle         idle;
-    ev_prepare      prepare;
-    ev_check        check;
-    ev_async        async;
-    int             fds[2], i, left = 0;
+#if EV_IDLE_ENABLE
+    ev_idle idle;
+#endif
+#if EV_PREPARE_ENABLE
+    ev_prepare prepare;
+#endif
+#if EV_CHECK_ENABLE
+    ev_check check;
+#endif
+    ev_async async;
+    int      fds[2], i, left = 0;
     if (pipe(fds))
         return -1;
     if (!(l = ev_loop_new(EVFLAG_NOENV | flag)) || ev_backend(l) != flag) {
@@ -4433,12 +4448,18 @@ static int destroyed_with_watchers(unsigned int flag) {
     }
     ev_periodic_init(&periodic, dl_periodic, 0., 1000., 0);
     ev_periodic_start(l, &periodic);
+#if EV_IDLE_ENABLE
     ev_idle_init(&idle, dl_idle);
     ev_idle_start(l, &idle);
+#endif
+#if EV_PREPARE_ENABLE
     ev_prepare_init(&prepare, dl_prepare);
     ev_prepare_start(l, &prepare);
+#endif
+#if EV_CHECK_ENABLE
     ev_check_init(&check, dl_check);
     ev_check_start(l, &check);
+#endif
     ev_async_init(&async, dl_async);
     ev_async_start(l, &async);
     ev_run(l, EVRUN_NOWAIT);
@@ -4449,8 +4470,17 @@ static int destroyed_with_watchers(unsigned int flag) {
     for (i = 0; i < 2; ++i)
         left += DL_LEFT(&io[i]);
     for (i = 0; i < 5; ++i)
-        left += DL_LEFT(&timers[i]) && ev_at(&timers[i]) > 90. && ev_at(&timers[i]) <= 100. + i;
-    left += DL_LEFT(&periodic) + DL_LEFT(&idle) + DL_LEFT(&prepare) + DL_LEFT(&check) + DL_LEFT(&async);
+        left += DL_LEFT(&timers[i]) && timers[i].at > 90. && timers[i].at <= 100. + i;
+    left += DL_LEFT(&periodic) + DL_LEFT(&async);
+#if EV_IDLE_ENABLE
+    left += DL_LEFT(&idle);
+#endif
+#if EV_PREPARE_ENABLE
+    left += DL_LEFT(&prepare);
+#endif
+#if EV_CHECK_ENABLE
+    left += DL_LEFT(&check);
+#endif
 #undef DL_LEFT
     ev_io_stop(l, &io[0]); /* made late: nothing of the loop is read */
     ev_timer_stop(l, &timers[0]);
@@ -4472,8 +4502,8 @@ static void destroyed_loop_group(void *p) {
             continue;
         }
         *expected += 1;
-        snprintf(name, sizeof name, "%s: a loop destroyed with twelve watchers started leaves %d inactive, not pending, the timers with the delay they had (QB-1309)", on[i].name, left);
-        OK(left == 12, name);
+        snprintf(name, sizeof name, "%s: a loop destroyed with %d watchers started leaves %d inactive, not pending, the timers with the delay they had (QB-1309)", on[i].name, DL_COUNT, left);
+        OK(left == DL_COUNT, name);
     }
 }
 
@@ -4519,6 +4549,8 @@ int main(void) {
     on_own_thread(spinning_loop_group, &expected, "a spinning io_uring loop and the work that waits on it");
     on_own_thread(refused_submission_group, &expected, "io_uring submissions refused while completions that overflowed wait");
 #ifdef QEV_TEST_VERIFY_PROFILE
+    (void) late_refusal_group;
+    (void) getevents_refused_group;
     SKIP("calls refused once the loop is up; io_uring's entry for the backlog refused",
          "they close a watched descriptor or put a foreign event in the loop's set, which its own checks refuse");
 #else

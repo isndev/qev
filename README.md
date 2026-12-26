@@ -382,11 +382,14 @@ An installed `qev` never overwrites an installed libev. Every path is ours:
 so one translation unit can hold both `<qev/ev.h>` and a real `<ev.h>` without either
 silently disappearing.
 
-> **What is not supported is *linking* qev and a real libev into the same program.**
+> **What is not supported is *linking* a standalone qev and a real libev into the same program.**
 > Both export the same `ev_*` symbols, and libev is a single translation unit — so an
 > archive is all-or-nothing. A program needing symbols from both fails to link with
 > `duplicate symbol`; a program touching only the symbols both provide links silently
 > and resolves them from whichever archive came first on the command line. Pick one.
+>
+> A qev embedded with `add_subdirectory` and `QB_EV_EMBED_INCLUDE_DIR` set, as in qb, is not
+> concerned: its symbols are `qb_ev_*`, so the program can also link a libev.
 
 The **libevent** compatibility layer (`event.h`) is kept but **off by default**: it
 exports 24 *unprefixed* upstream libevent symbols, and libevent is far more widely

@@ -2647,6 +2647,11 @@ timers, such as triggering an event on each "midnight, local time", or
 other complicated rules. This cannot easily be done with C<ev_timer>
 watchers, as those cannot react to time jumps.
 
+qev: a change of the wall clock by less than a second is not a time jump.
+The periodics keep the times they had, and a pass that is already waiting is
+not cut short: when the clock was set forward, a periodic can then trigger
+late, by at most that change.
+
 As with timers, the callback is guaranteed to be invoked only when the
 point in time where it is supposed to trigger has passed. If multiple
 timers become ready during the same loop iteration then the ones with

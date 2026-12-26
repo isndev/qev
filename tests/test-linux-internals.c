@@ -55,6 +55,14 @@
    makes it under -Os where no configuration pins it (the autotools build, an embedder's) --, where ev.c makes linux
    aio's system calls through its own x86-64 asm block. qev's CMake configuration pins 0x7f, so no other build compiles
    that block (Huly QB-1283: its four- and six-argument wrappers dropped an argument, unseen). */
+/* linux-internals-verify (QEV_TEST_VERIFY_PROFILE): the same checks with the loop's own (EV_VERIFY 3: its watcher lists
+   and heaps read whole after each start and stop), assertions on in every build type (Huly QB-1309).
+   The cases that close a watched descriptor or feed a foreign event are left out: those checks refuse both. */
+#ifdef QEV_TEST_VERIFY_PROFILE
+#undef NDEBUG
+#undef EV_VERIFY
+#define EV_VERIFY 3
+#endif
 #ifdef QEV_TEST_SIZE_PROFILE
 #undef EV_FEATURES
 #define EV_FEATURES 0x7c
@@ -2945,6 +2953,10 @@ static void refused_submission_group(void *p) {
     if (l)
         bz_end(l);
 
+#ifdef QEV_TEST_VERIFY_PROFILE
+    SKIP("io_uring: a watched descriptor closed under a refused submission", "the loop's own checks stop the program on a watcher whose descriptor is closed");
+    --*expected;
+#else
     /* and one that kills a descriptor whose change that reify has still to make: watched for reading, its poll left
        unsubmitted by a pass that makes no poll, a second watcher started on it behind 130 quiet descriptors, and closed.
        The reify's first submission has the poll of the closed descriptor answered EBADF, the second is refused and reads
@@ -2984,6 +2996,7 @@ static void refused_submission_group(void *p) {
     bz_plan(0);
     if (l)
         bz_end(l);
+#endif
 }
 
 /* ---- a call refused once the loop is up (Huly QB-1284) ----
@@ -4378,6 +4391,92 @@ static void signal_flag_group(void *p) {
 #endif
 }
 
+/* ---- a loop destroyed with its watchers started (Huly QB-1246, QB-1309) ----
+   Each is left inactive, not pending, and off the loop's lists: io_uring and linux aio stop a watcher of their own while
+   the loop is being destroyed, and that stop reads the lists whole where the loop's own checks are compiled in
+   (linux-internals-verify). The timers keep the delay they had left. */
+static void dl_io(EV_P_ ev_io *w, int revents) { (void) w; (void) revents; }
+static void dl_timer(EV_P_ ev_timer *w, int revents) { (void) w; (void) revents; }
+static void dl_periodic(EV_P_ ev_periodic *w, int revents) { (void) w; (void) revents; }
+static void dl_idle(EV_P_ ev_idle *w, int revents) { (void) w; (void) revents; }
+static void dl_prepare(EV_P_ ev_prepare *w, int revents) { (void) w; (void) revents; }
+static void dl_check(EV_P_ ev_check *w, int revents) { (void) w; (void) revents; }
+static void dl_async(EV_P_ ev_async *w, int revents) { (void) w; (void) revents; }
+static void dl_once(int revents, void *arg) { (void) revents; (void) arg; }
+/* -1: no loop on this backend, or no pipe; else how many of the twelve were left as ev_TYPE_stop leaves them */
+static int destroyed_with_watchers(unsigned int flag) {
+    struct ev_loop *l;
+    ev_io           io[2];
+    ev_timer        timers[5];
+    ev_periodic     periodic;
+    ev_idle         idle;
+    ev_prepare      prepare;
+    ev_check        check;
+    ev_async        async;
+    int             fds[2], i, left = 0;
+    if (pipe(fds))
+        return -1;
+    if (!(l = ev_loop_new(EVFLAG_NOENV | flag)) || ev_backend(l) != flag) {
+        if (l)
+            ev_loop_destroy(l);
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    for (i = 0; i < 2; ++i) { /* two on one descriptor */
+        ev_io_init(&io[i], dl_io, fds[0], EV_READ);
+        ev_io_start(l, &io[i]);
+    }
+    for (i = 0; i < 5; ++i) {
+        ev_timer_init(&timers[i], dl_timer, 100. + i, 0.);
+        ev_timer_start(l, &timers[i]);
+    }
+    ev_periodic_init(&periodic, dl_periodic, 0., 1000., 0);
+    ev_periodic_start(l, &periodic);
+    ev_idle_init(&idle, dl_idle);
+    ev_idle_start(l, &idle);
+    ev_prepare_init(&prepare, dl_prepare);
+    ev_prepare_start(l, &prepare);
+    ev_check_init(&check, dl_check);
+    ev_check_start(l, &check);
+    ev_async_init(&async, dl_async);
+    ev_async_start(l, &async);
+    ev_run(l, EVRUN_NOWAIT);
+    ev_once(l, fds[0], EV_READ, 200., dl_once, 0); /* the loop's own to free, on two of its lists */
+    ev_feed_event(l, &io[1], EV_READ);             /* pending as the loop goes */
+    ev_loop_destroy(l);
+#define DL_LEFT(w) (!ev_is_active(w) && !ev_is_pending(w))
+    for (i = 0; i < 2; ++i)
+        left += DL_LEFT(&io[i]);
+    for (i = 0; i < 5; ++i)
+        left += DL_LEFT(&timers[i]) && ev_at(&timers[i]) > 90. && ev_at(&timers[i]) <= 100. + i;
+    left += DL_LEFT(&periodic) + DL_LEFT(&idle) + DL_LEFT(&prepare) + DL_LEFT(&check) + DL_LEFT(&async);
+#undef DL_LEFT
+    ev_io_stop(l, &io[0]); /* made late: nothing of the loop is read */
+    ev_timer_stop(l, &timers[0]);
+    close(fds[0]);
+    close(fds[1]);
+    return left;
+}
+static void destroyed_loop_group(void *p) {
+    int *const expected = (int *) p;
+    static const struct { unsigned int flag; const char *name; } on[] = {
+        {EVBACKEND_EPOLL, "epoll"}, {EVBACKEND_IOURING, "io_uring"}, {EVBACKEND_LINUXAIO, "linux aio"}, {EVBACKEND_POLL, "poll"}, {EVBACKEND_SELECT, "select"}};
+    size_t i;
+    for (i = 0; i < sizeof on / sizeof on[0]; ++i) {
+        char      name[200];
+        int const left = destroyed_with_watchers(on[i].flag);
+        if (left < 0) {
+            snprintf(name, sizeof name, "%s: a loop destroyed with its watchers started", on[i].name);
+            SKIP(name, "no loop on this backend here");
+            continue;
+        }
+        *expected += 1;
+        snprintf(name, sizeof name, "%s: a loop destroyed with twelve watchers started leaves %d inactive, not pending, the timers with the delay they had (QB-1309)", on[i].name, left);
+        OK(left == 12, name);
+    }
+}
+
 int main(void) {
     int r, expected, aio_ok;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -4413,13 +4512,19 @@ int main(void) {
     }
 
     on_own_thread(waited_group, &expected, "the helper of the cases whose pass has to wait");
+    on_own_thread(destroyed_loop_group, &expected, "the loops destroyed with their watchers started");
     on_own_thread(auto_loop_groups, &expected, "the timerfd and inotify groups");
     on_own_thread(slow_backend_group, &expected, "the clock of a loop whose backend was slow to make");
     on_own_thread(refused_calls_group, &expected, "the calls a loop asks once before it counts on them");
     on_own_thread(spinning_loop_group, &expected, "a spinning io_uring loop and the work that waits on it");
     on_own_thread(refused_submission_group, &expected, "io_uring submissions refused while completions that overflowed wait");
+#ifdef QEV_TEST_VERIFY_PROFILE
+    SKIP("calls refused once the loop is up; io_uring's entry for the backlog refused",
+         "they close a watched descriptor or put a foreign event in the loop's set, which its own checks refuse");
+#else
     on_own_thread(late_refusal_group, &expected, "calls refused once the loop is up");
     on_own_thread(getevents_refused_group, &expected, "io_uring's entry for the backlog refused");
+#endif
     on_own_thread(second_life_group, &expected, "the default loop's second life");
     on_own_thread(wall_jump_group, &expected, "a wall clock set just after the loop read it");
     on_own_thread(signal_flag_group, &expected, "a signal on a loop asked for a signalfd");
@@ -4734,8 +4839,10 @@ int main(void) {
        served, refused and started again, the embedded epoll set's poll (three) and the two terms its drain rests on
        (three) -- epoll's watcher started while the wait runs (one), epoll's restart (two), the clock of a loop slow to
        make (four; three in the build for size), the default loop made again after each way one ends (twelve; eleven
-       there), a wall clock set just after the loop read it (three), a signal under EVFLAG_SIGNALFD (two) and the helper
-       of the cases whose pass has to wait (four): 155 on a host with them all, 141 in the build for size, whose linux
+       there), a wall clock set just after the loop read it (three), a signal under EVFLAG_SIGNALFD (two), a loop
+       destroyed with its watchers started (five, one a backend) and the helper
+       of the cases whose pass has to wait (four): 160 on a host with them all, 106 in the build with the loop's own
+       checks (EV_VERIFY 3 refuses a watcher whose descriptor is closed and an event of a foreign descriptor), 146 in the build for size, whose linux
        aio calls pass through ev.c's asm block (the wrappers are compiled wherever linux aio, io_uring or the clock
        syscall needs them). A group skips only where the
        build, the host or the environment lacks what it needs, each asked of the kernel or read from LIBEV_FLAGS, never

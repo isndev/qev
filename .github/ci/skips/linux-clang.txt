@@ -7,6 +7,10 @@ cmake-full-suites|loops|linux aio: lifecycle, regrow and fallback return every a
 # the build for size makes linux aio's calls in ev.c's own asm, past the wrapper these two cases answer from
 cmake-full-suites|linux-internals-size|linux aio's question interrupted by a signal (ev.c makes linux aio's calls through its own asm block in this build: the wrapper does not see them)
 cmake-full-suites|linux-internals-size|linux aio refused one of its calls once the loop is up (ev.c makes linux aio's calls through its own asm block in this build: the wrapper does not see them)
+# the build with the loop's own checks (EV_VERIFY 3): what those checks refuse by design is not asked of it
+cmake-full-suites|linux-internals-verify|io_uring: a watched descriptor closed under a refused submission (the loop's own checks stop the program on a watcher whose descriptor is closed)
+cmake-full-suites|linux-internals-verify|calls refused once the loop is up; io_uring's entry for the backlog refused (they close a watched descriptor or put a foreign event in the loop's set, which its own checks refuse)
+cmake-full-suites|linux-internals-verify|linux aio: a request's key is its place while it is queued and 0 otherwise, one submission of three refused EBADF, its watcher killed (this build's assertion ends the process at that refusal)
 # the default build's archive: no kqueue, no event ports, no linux aio on Linux
 per-backend-smoke|-|backend kqueue refused by this host
 per-backend-smoke|-|backend port refused by this host

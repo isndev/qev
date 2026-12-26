@@ -106,6 +106,11 @@ on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 
 ### Fixed
 
+- **`ev_loop_destroy` empties the lists of the loop as it detaches its watchers (qb Huly QB-1309).** This concerns only a
+  build with the loop's own checks (`EV_VERIFY` at 3) that destroys an io_uring or a linux aio loop with watchers still
+  started. These checks then stopped the process, since `ev_loop_destroy` detaches the watchers. The default build makes
+  no such check, and does the same as before.
+
 - **Under a seccomp filter that refuses `epoll_pwait2`, the loop waits through `epoll_wait` (qb Huly QB-1284).** seccomp
   is the Linux filter that limits the system calls of a process, in a container for example. A filter older than Linux
   5.11 does not know `epoll_pwait2` and refuses it, often with `EPERM`. Since 5.1.0 the epoll backend kept the call
